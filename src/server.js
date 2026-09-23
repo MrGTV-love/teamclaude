@@ -3801,10 +3801,17 @@ function blockingResets(accountManager, account, model) {
   // tells the operator a week-long wait clears tomorrow.
   const bucket = accountManager._weeklyBucketFor(model);
   const weeklyThreshold = accountManager.thresholdFor(bucket);
-  const weekly = accountManager._governingWeekly(account, model);
+  // Fork KTD10: while the shared weekly bucket is exempt, _isNearQuota gates on
+  // the family's own bucket alone, so the shared reset is not a blocker here.
+  const sharedExempt = accountManager._weeklyAllowedExempt?.(account) ?? false;
+  const weekly = sharedExempt
+    ? accountManager._familyOwnWeekly(account, model)
+    : accountManager._governingWeekly(account, model);
   if (weekly != null && weekly >= weeklyThreshold) {
-    if (q[bucket] != null && q[bucket] >= weeklyThreshold) resets.push(q[`${bucket}Reset`]);
-    if (bucket !== 'unified7d' && q.unified7d != null && q.unified7d >= weeklyThreshold) {
+    if (q[bucket] != null && q[bucket] >= weeklyThreshold && !(sharedExempt && bucket === 'unified7d')) {
+      resets.push(q[`${bucket}Reset`]);
+    }
+    if (!sharedExempt && bucket !== 'unified7d' && q.unified7d != null && q.unified7d >= weeklyThreshold) {
       resets.push(q.unified7dReset);
     }
     const scoped = bucket === 'unified7d' ? accountManager._scopedWeekly(account, model) : null;

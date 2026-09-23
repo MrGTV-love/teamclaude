@@ -320,6 +320,18 @@ function sampleModelFor(route) {
   return route.match[0].replace(/\*/g, '') || 'model';
 }
 
+/**
+ * Whether the weekly "allowed" exemption (fork KTD10, hand edit A) is on:
+ * `config.affinity.weeklyAllowedExemption`, default ON and independent of
+ * `affinity.enabled`, so the baseline keeps the founder's quota behavior. Only
+ * an explicit `false` turns it off and returns upstream's weekly rule.
+ * @param {{affinity?: {weeklyAllowedExemption?: unknown}|null}|null|undefined} config
+ * @returns {boolean}
+ */
+export function resolveWeeklyAllowedExemption(config) {
+  return config?.affinity?.weeklyAllowedExemption !== false;
+}
+
 export class AccountManager {
   /**
    * @param {Array<Object>} accounts  config entries, credentials resolved
@@ -337,8 +349,9 @@ export class AccountManager {
    * @param {Object} [opts.adaptive]
    * @param {Object} [opts.sessionTracker]
    * @param {Object} [opts.expiryRouting]
+   * @param {Object} [opts.affinity]  the config's `affinity` object (fork)
    */
-  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, codexRefreshFn = refreshCodexToken, throttleProbeFloorMs, familyStaleMs, statusStaleMs, forcedRefreshFloorMs = FORCED_REFRESH_FLOOR_MS, routes, ramp, distributeSessions = false, adaptive, sessionTracker, expiryRouting } = {}) {
+  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, codexRefreshFn = refreshCodexToken, throttleProbeFloorMs, familyStaleMs, statusStaleMs, forcedRefreshFloorMs = FORCED_REFRESH_FLOOR_MS, routes, ramp, distributeSessions = false, adaptive, sessionTracker, expiryRouting, affinity } = {}) {
     // How long a just-minted token is trusted against a forced refresh.
     this._forcedRefreshFloorMs = forcedRefreshFloorMs;
     // Injectable for tests (mirrors Prober's probeFn); defaults to the real
@@ -453,6 +466,15 @@ export class AccountManager {
     // reset hours ago. Past this it is dropped and the local buckets decide.
     this.statusStaleMs = statusStaleMs
       ?? (Number(process.env.TEAMCLAUDE_STATUS_STALE_MS) || 30 * 60_000);
+    // Fork KTD10: don't bench on the shared weekly bucket while upstream still
+    // serves the account (see _weeklyAllowedExempt). Default on.
+    this.weeklyAllowedExemption = resolveWeeklyAllowedExemption({ affinity });
+  }
+
+  /** Hot-apply the weekly exemption from a reloaded `affinity` config object.
+   * @param {{weeklyAllowedExemption?: unknown}|null|undefined} affinity */
+  setWeeklyAllowedExemption(affinity) {
+    this.weeklyAllowedExemption = resolveWeeklyAllowedExemption({ affinity });
   }
 
   /**
@@ -3201,7 +3223,11 @@ export class AccountManager {
     // overall cap is barred from the families too, which is what stops it
     // ratcheting further past that cap. When the family bucket isn't reported
     // (e.g. the plan doesn't expose it) the shared one answers alone.
-    const weeklyVal = this._governingWeekly(account, model);
+    // Fork KTD10: while the shared bucket is exempt, the family's own bucket
+    // answers alone instead (null for a model with no family bucket).
+    const weeklyVal = this._weeklyAllowedExempt(account)
+      ? this._familyOwnWeekly(account, model)
+      : this._governingWeekly(account, model);
     if (weeklyVal != null && weeklyVal >= this.thresholdFor(this._weeklyBucketFor(model), account)) return true;
 
     // Standard quotas (API key accounts)
@@ -3216,6 +3242,44 @@ export class AccountManager {
     }
 
     return false;
+  }
+
+  /**
+   * Fork KTD10 (hand edit A): is the SHARED weekly bucket exempt from gating?
+   * The 7-day unified-utilization header can read ~1.0 while Anthropic still
+   * serves the account — status `allowed`, usually because only the Sonnet
+   * weekly bucket, which real Sonnet traffic draws from, still has headroom.
+   * Benching on that raw number drops a healthy account from rotation and the
+   * pool collapses to "all over threshold". Never lifts a `rejected` status
+   * (upstream has already refused the account), and only the shared bucket:
+   * the 5-hour bucket and a family's own weekly bucket still gate. Off via
+   * `affinity.weeklyAllowedExemption: false`, which restores upstream's rule.
+   * Call after _clearExpiredQuotas so a stale status has already been dropped.
+   */
+  _weeklyAllowedExempt(account) {
+    if (!this.weeklyAllowedExemption) return false;
+    const q = account.quota;
+    if (q.unifiedStatus === 'rejected') return false;
+    if (q.unifiedStatus === 'allowed') return true;
+    return q.unified7dSonnet != null && q.unified7dSonnet < this.thresholdFor('unified7dSonnet', account);
+  }
+
+  /** Public read of _weeklyAllowedExempt for the display surfaces (the TUI
+   * blocked tag), so they gate on the same flag routing does.
+   * @param {any} account */
+  weeklySharedExempt(account) {
+    // Same order as getStatus and _isNearQuota: drop a stale status first.
+    this._clearExpiredQuotas(account);
+    return this._weeklyAllowedExempt(account);
+  }
+
+  /** The weekly bucket that is `model`'s own, without the shared unified7d:
+   * its family field, else a learned scoped bucket, else null. What gates a
+   * request while the shared bucket is exempt (see _weeklyAllowedExempt). */
+  _familyOwnWeekly(account, model) {
+    const key = this._weeklyBucketFor(model);
+    if (key !== 'unified7d') return account.quota[key] ?? null;
+    return this._scopedWeekly(account, model)?.utilization ?? null;
   }
 
   /**
@@ -4195,6 +4259,9 @@ export class AccountManager {
         // renderer's "is there a breakdown" test stays a plain truthiness check.
         sessionsByBucket: sessions.perAccountBucket?.[a.index] || null,
         quota: { ...a.quota },
+        // Fork KTD10: whether the shared weekly bucket is exempt right now, so
+        // the Models row and the attached dashboard gate as routing does.
+        weeklySharedExempt: this._weeklyAllowedExempt(a),
         // `byBucket` is the one nested value under `usage`, so the shallow copy
         // that covers every flat counter beside it would hand the caller a live
         // reference into the account, leaving the payload half snapshot and half

@@ -249,6 +249,25 @@ export function gatingUtilization(quota, bucketKey) {
   return Math.max(own, shared);
 }
 
+/**
+ * Fork KTD10: `gatingUtilization`, unless the account's shared weekly bucket is
+ * exempt (AccountManager._weeklyAllowedExempt, reported as
+ * `weeklySharedExempt`). While exempt the family's own bucket answers alone and
+ * the shared bucket gates nothing. The display surfaces call this with the
+ * same flag the router used, so they never show ✗ on an account it serves.
+ * For the shared key, `family` names the model family whose learned scoped
+ * weekly bucket then answers (AccountManager._familyOwnWeekly does the same).
+ * @param {Record<string, any>|null|undefined} quota
+ * @param {string} bucketKey
+ * @param {boolean} [sharedExempt]
+ * @param {string|null} [family]
+ */
+export function weeklyGatingUtilization(quota, bucketKey, sharedExempt = false, family = null) {
+  if (!sharedExempt) return gatingUtilization(quota, bucketKey);
+  if (bucketKey !== 'unified7d') return quota?.[bucketKey] ?? null;
+  return family ? (quota?.scopedWeekly?.[family]?.utilization ?? null) : null;
+}
+
 // Every bucket weeklyBucketForModel can name: the family-specific ones plus the
 // shared bucket the rest fall back to. Exported so a caller that must cover all
 // of them at once does not keep a second copy of the list.

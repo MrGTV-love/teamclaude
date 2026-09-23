@@ -1,5 +1,5 @@
 import { formatMoney } from './oauth.js';
-import { findFamilyBlock, modelGlobOverlaps, gatingUtilization, resolveMaxUsage, resolveSwitchThreshold, resolveFleetThreshold, switchThresholdDiffs } from './model.js';
+import { findFamilyBlock, modelGlobOverlaps, weeklyGatingUtilization, resolveMaxUsage, resolveSwitchThreshold, resolveFleetThreshold, switchThresholdDiffs } from './model.js';
 import { safeLine } from './safe-text.js';
 import { ROUTE_COLORS } from './config-ops.js';
 
@@ -532,6 +532,7 @@ function formatAccountStatus(account, now, paint) {
  */
 function modelRoutingLine(account, thresholdFor, blocked, now, paint) {
   const q = account.quota || {};
+  const sharedExempt = account.weeklySharedExempt === true;
   // A family is metered here when its own weekly bucket is known, or when only
   // the learned one is: a spent reading is cleared for revalidation (see
   // refreshExpiredQuotas) while `scopedWeekly` keeps its own until that bucket's
@@ -574,7 +575,10 @@ function modelRoutingLine(account, thresholdFor, blocked, now, paint) {
     //     folded into `sharedOver` instead, so a family still inherits it.
     // Using the governing value for the cap would redden Fable because Opus
     // spent the shared weekly, which is not a decision the router made.
-    const gating = gatingUtilization(q, bucketKey);
+    // Fork KTD10: while the shared weekly bucket is exempt, routing gates on
+    // the family's own bucket alone (for Opus, its learned scoped bucket), so
+    // this row does too.
+    const gating = weeklyGatingUtilization(q, bucketKey, sharedExempt, label.toLowerCase());
     const weeklyOver = overThreshold(gating, bucketKey) || overCap(q[bucketKey] ?? null, bucketKey);
     const mark = sharedOver || weeklyOver ? paint.red('✗') : paint.green('✓');
     // The recovery time is the LATEST reset among the two WEEKLY buckets
@@ -603,14 +607,31 @@ function modelRoutingLine(account, thresholdFor, blocked, now, paint) {
     // once a per-account table sets them apart (#409).
     const t = Number(thresholdFor(bucketKey));
     const over = [];
-    if (!Number.isNaN(t)) {
+    if (!Number.isNaN(t) && sharedExempt && bucketKey === 'unified7d') {
+      // Fork KTD10: the exempt shared bucket blocks nothing; what blocks this
+      // family is its learned scoped bucket, so that reset is the recovery time.
+      const scoped = q.scopedWeekly?.[label.toLowerCase()];
+      if (scoped?.utilization != null && scoped.utilization >= t) over.push(parseTs(scoped.resetAt));
+    } else if (!Number.isNaN(t)) {
       if (q[bucketKey] != null && q[bucketKey] >= t) over.push(parseTs(reset));
-      if (bucketKey !== 'unified7d' && q.unified7d != null && q.unified7d >= t) {
+      if (!sharedExempt && bucketKey !== 'unified7d' && q.unified7d != null && q.unified7d >= t) {
         over.push(parseTs(q.unified7dReset));
       }
     }
+    // The exemption lifts the shared THRESHOLD, not the shared CAP
+    // (capExceeded still enforces it), so a capped shared bucket still holds
+    // the account until its own reset.
+    const capHold = !Number.isNaN(t) && sharedExempt && overCap(q.unified7d ?? null, 'unified7d');
+    if (capHold) over.push(parseTs(q.unified7dReset));
+    // Likewise a family held by its OWN cap: with the shared threshold lifted
+    // nothing else names a time, so that bucket's reset is the recovery time.
+    const famCapHold = !Number.isNaN(t) && sharedExempt && bucketKey !== 'unified7d'
+      && overCap(q[bucketKey] ?? null, bucketKey);
+    if (famCapHold && !(q[bucketKey] != null && q[bucketKey] >= t)) over.push(parseTs(reset));
     const resetTs = over.length && over.every(Boolean) ? Math.max(...over) : null;
-    const when = weeklyOver && resetTs && resetTs > now ? paint.dim(` ${formatDuration(resetTs - now)}`) : '';
+    // A family cell's weeklyOver covers only its own bucket; a capped shared
+    // bucket holds it too (it is in sharedOver), so its time is shown as well.
+    const when = (weeklyOver || capHold || famCapHold) && resetTs && resetTs > now ? paint.dim(` ${formatDuration(resetTs - now)}`) : '';
     return `${label} ${mark}${when}`;
   };
 

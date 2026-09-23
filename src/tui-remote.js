@@ -234,6 +234,13 @@ export class RemoteAccountManager {
     return typeof this.switchThreshold === 'number' ? this.switchThreshold : 0.98;
   }
 
+  /** Fork KTD10: mirrors AccountManager.weeklySharedExempt from the flag the
+   * server reported on the account.
+   * @param {any} account */
+  weeklySharedExempt(account) {
+    return account?.weeklySharedExempt === true;
+  }
+
   get effectiveThreshold() {
     return this.thresholdFor('default');
   }

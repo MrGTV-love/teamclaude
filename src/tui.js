@@ -1,5 +1,5 @@
 import { createWriteStream } from 'node:fs';
-import { gatingUtilization } from './model.js';
+import { weeklyGatingUtilization } from './model.js';
 import { importCredentials, fetchProfile } from './oauth.js';
 import {
   sameIdentity,
@@ -310,7 +310,12 @@ export function resetCreditTag(quota, now = Date.now()) {
   return available ? `RC${available}` : '';
 }
 
-export function blockedFamilies(quota, threshold) {
+/**
+ * @param {Record<string, any>} quota
+ * @param {number|((bucket: string) => number)} threshold
+ * @param {boolean} [sharedExempt]  fork KTD10: the shared weekly bucket is exempt
+ */
+export function blockedFamilies(quota, threshold, sharedExempt = false) {
   const at = typeof threshold === 'function' ? threshold : () => threshold;
   const out = [];
   for (const [label, key] of [['Sonnet', 'unified7dSonnet'], ['Fable', 'unified7dFable']]) {
@@ -320,7 +325,7 @@ export function blockedFamilies(quota, threshold) {
     // weekly too, so an account under its family cap can be over the shared one
     // and unable to serve that family at all (#175). This tag displays a routing
     // decision, so deriving it a second way here would be a copy that drifts.
-    const gating = gatingUtilization(quota, key);
+    const gating = weeklyGatingUtilization(quota, key, sharedExempt);
     if (gating != null && gating >= at(key)) out.push(label);
   }
   return out;
@@ -403,6 +408,18 @@ const BAR_GREEN = { bg: '42', fg: '30' };
 const BAR_YELLOW = { bg: '43', fg: '30' };
 const BAR_ORANGE = { bg: '48;5;208', fg: '30' };
 const BAR_RED = { bg: '41', fg: '97' };
+
+/**
+ * Fork KTD10: where the Wk bar reddens. Normally the routing limit (threshold
+ * or per-account cap). While the shared weekly bucket is exempt, routing does
+ * not refuse on it, so only the per-account cap, which still binds, reddens it.
+ * @param {number|null|undefined} limit  limFor('unified7d')
+ * @param {number|null|undefined} cap    resolveMaxUsage(maxUsage, 'unified7d')
+ * @param {boolean} sharedExempt
+ */
+export function weeklyBarThreshold(limit, cap, sharedExempt) {
+  return sharedExempt ? (cap ?? null) : limit;
+}
 
 /**
  * Pick a bar color. A bucket at or above `threshold` is red whatever its pace:
@@ -1913,7 +1930,7 @@ export class TUI {
       const anySonnet = members.some(a => a.quota.unified7dSonnet != null);
       const families = (anyFable ? 1 : 0) + (anySonnet ? 1 : 0);
       const tagW = members.reduce((w, a) => {
-        const names = blockedFamilies(a.quota, key => this.am.thresholdFor(key, a));
+        const names = blockedFamilies(a.quota, key => this.am.thresholdFor(key, a), this.am.weeklySharedExempt?.(a) ?? false);
         return names.length ? Math.max(w, 4 + vw(names.join(' '))) : w;
       }, 0);
       // Same rule for the `$`/`$!` money tag: a column the row can draw is a
@@ -2240,7 +2257,9 @@ export class TUI {
       return cap == null ? th : (typeof th === 'number' ? Math.min(th, cap) : cap);
     };
     let th1 = limFor(r1 === q.unified5h ? 'unified5h' : 'tokens');
-    const th2 = limFor(r2 === q.unified7d ? 'unified7d' : 'requests');
+    const th2 = r2 === q.unified7d
+      ? weeklyBarThreshold(limFor('unified7d'), resolveMaxUsage(a.maxUsage, 'unified7d'), this.am.weeklySharedExempt?.(a) ?? false)
+      : limFor('requests');
 
     // A list with no five-hour window to draw (see _listLayout) starts the row
     // at the weekly bar.
@@ -2268,7 +2287,7 @@ export class TUI {
     // limFor, not thresholdFor: it is min(per-bucket threshold, per-account cap),
     // so the tag covers both ceilings and still judges each family against its
     // OWN configured threshold.
-    const blocked = blockedFamilies(q, limFor);
+    const blocked = blockedFamilies(q, limFor, this.am.weeklySharedExempt?.(a) ?? false);
     if (blocked.length) line += `  ${red('⊘ ' + blocked.join(' '))}`;
     // Money tag last, so it sits at the end of the row where the eye lands after
     // the bars. Red once real money has moved, yellow while it only could.

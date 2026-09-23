@@ -115,8 +115,13 @@ test('gatingUtilization keeps null as unreported for every combination', () => {
 // every pre-existing fixture leaves it null and nothing executed that arm.
 // ---------------------------------------------------------------------------
 
-test('Sonnet is gated by the shared bucket exactly as Fable is', () => {
+// Fork KTD10: with the weekly "allowed" exemption on (the fork default), an
+// account whose Sonnet bucket has room is deliberately NOT benched on the shared
+// bucket; test/weekly-allowed-exemption.test.js covers that. Upstream's rule is
+// checked here with the flag off.
+test('Sonnet is gated by the shared bucket exactly as Fable is (KTD10: exemption off)', () => {
   const am = managerWith({ unified7d: 1.0, unified7dSonnet: 0.2 });
+  am.setWeeklyAllowedExemption({ weeklyAllowedExemption: false });
   assert.equal(am._governingWeekly(am.accounts[0], SONNET), 1.0);
   assert.equal(am._isAvailable(am.accounts[0], SONNET), false,
     'an account past its shared weekly cap kept serving Sonnet');
