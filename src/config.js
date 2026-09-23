@@ -2,7 +2,7 @@ import { readFile, open, mkdir, chmod, rename, unlink, realpath } from 'node:fs/
 import { openSync, writeSync, closeSync, readFileSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 import { resolveUpstreamProxy, setUpstreamProxy } from './upstream-proxy.js';
 import { ensureAccountIds } from './account-id.js';
 
@@ -45,6 +45,34 @@ export async function saveState(state) {
   await writeJsonAtomic(getStatePath(), state);
 }
 
+/** sha256 of the state file as it is on disk now; null when absent or
+ * unreadable. Tells a process's own save from a successor's. */
+export async function stateFingerprint() {
+  try {
+    return createHash('sha256').update(await readFile(getStatePath())).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fork KTD14: saveState for a draining process. Returns the sha256 of the bytes
+ * written. With `unlessChangedFrom` (a stateFingerprint value), the file must
+ * still hash to it or it is left alone and this returns false; the check runs
+ * after the temp file is on disk, right before the rename, so the window it
+ * leaves is as narrow as a filesystem without compare-and-swap allows. A
+ * successor writing inside that window (a read and a rename apart) can still be
+ * overwritten — accepted.
+ * @param {object} state
+ * @param {string|null} [unlessChangedFrom]
+ * @returns {Promise<string|false>}
+ */
+export async function saveStateGuarded(state, unlessChangedFrom) {
+  return writeJsonAtomic(getStatePath(), state, unlessChangedFrom === undefined ? {} : {
+    beforeRename: async () => await stateFingerprint() === unlessChangedFrom,
+  });
+}
+
 /**
  * Write a JSON document so that the file at `path` is, at every instant, either
  * the previous complete document or the new one.
@@ -61,8 +89,16 @@ export async function saveState(state) {
  * "enforce 0600 on every save" behaviour of the old code holds: a config that
  * was once world-readable becomes 0600 on the next save, and the tokens are
  * never on disk under a looser mode even for an instant.
+ *
+ * Returns the sha256 of the bytes written. `beforeRename`, when given, runs
+ * once the temp file is on disk; if it resolves false the temp file is removed,
+ * the target is left alone, and this returns false (saveStateGuarded).
+ * @param {string} path
+ * @param {unknown} value
+ * @param {{ beforeRename?: () => Promise<boolean> }} [opts]
+ * @returns {Promise<string|false>}
  */
-async function writeJsonAtomic(path, value) {
+async function writeJsonAtomic(path, value, { beforeRename } = {}) {
   // A rename replaces the NAME, so a config that is a symlink (a dotfiles
   // checkout, say) would silently become a regular file where the old in-place
   // write followed the link. Resolve it first; a dangling or absent path is
@@ -70,17 +106,23 @@ async function writeJsonAtomic(path, value) {
   path = await realpath(path).catch(() => path);
   await mkdir(dirname(path), { recursive: true });
   const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+  const body = JSON.stringify(value, null, 2) + '\n';
   try {
     const fh = await open(tmp, 'w', 0o600);
     try {
-      await fh.writeFile(JSON.stringify(value, null, 2) + '\n');
+      await fh.writeFile(body);
       await fh.sync();
     } finally {
       await fh.close();
     }
     // `open`'s mode is masked by the umask; make the mode exact regardless.
     await chmod(tmp, 0o600).catch(() => {});
+    if (beforeRename && !(await beforeRename())) {
+      await unlink(tmp).catch(() => {});
+      return false;
+    }
     await rename(tmp, path);
+    return createHash('sha256').update(body).digest('hex');
   } catch (err) {
     // Never leave a half-written copy of the credentials lying beside the config.
     await unlink(tmp).catch(() => {});

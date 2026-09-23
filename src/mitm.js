@@ -230,6 +230,74 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
   // client), for the same reason. The map is bounded by accounts × client keys,
   // both operator-controlled.
   const serverPromises = new Map();
+
+  // Shutdown drain (KTD14). The terminating servers below are not the base
+  // http.Server, so its close / closeIdleConnections / closeAllConnections never
+  // reach a tunnel: a live tunnel held the drain open to its bound and was cut
+  // by the exit backstop. So this handler drains its own. In-flight requests are
+  // counted here at the source (a 'request' and its response's 'close', as the
+  // base listener is counted) — the activity hooks cannot be used for this,
+  // since request ids are per listener and some paths report an end with no
+  // start. On beginDrain(): each h2 session is sent a GOAWAY (its open streams
+  // finish, no new ones open, and the session closes when the last one does),
+  // an h1 response not yet started is sent `Connection: close`, one already
+  // streaming has its tunnel closed when it ends, and a new CONNECT is refused.
+  // An idle h1 tunnel is left open: closing it could reset a request the client
+  // is writing at that instant, so its next request is answered with
+  // `Connection: close` instead. closeTunnels() ends whatever is left once the
+  // drain is over.
+  let draining = false;
+  let inFlight = 0;
+  /** Every raw CONNECT socket this handler was given, of any mode. @type {Set<import('node:net').Socket>} */
+  const tunnels = new Set();
+  /** @type {Set<import('node:http2').ServerHttp2Session>} */
+  const sessions = new Set();
+  /** Terminated h1 tunnels (TLS side). @type {Set<import('node:net').Socket>} */
+  const h1Sockets = new Set();
+  /** h1 responses in flight per terminated tunnel. @type {Map<import('node:net').Socket, number>} */
+  const h1Busy = new Map();
+  /** @type {Set<any>} */
+  const h1Responses = new Set();
+  const beginDrain = () => {
+    if (draining) return;
+    draining = true;
+    for (const s of sessions) s.close();
+    for (const res of h1Responses) if (!res.headersSent) res.shouldKeepAlive = false;
+  };
+  const closeTunnels = () => {
+    for (const s of sessions) s.destroy();
+    for (const s of h1Sockets) s.destroy();
+    for (const s of tunnels) s.destroy();
+  };
+  /**
+   * Count and drain-shape one terminated request. `req`/`res` are the h2
+   * compatibility objects or, for an h1 client (allowHTTP1), the plain http
+   * ones — hence the loose types.
+   * @param {any} req
+   * @param {any} res
+   */
+  const trackRequest = (req, res) => {
+    inFlight++;
+    const sock = req.httpVersionMajor < 2 ? req.socket : null;
+    if (sock) {
+      h1Busy.set(sock, (h1Busy.get(sock) || 0) + 1);
+      h1Responses.add(res);
+      // No `Connection` header exists in h2; the GOAWAY does that job there.
+      if (draining) res.shouldKeepAlive = false;
+    }
+    res.once('close', () => {
+      inFlight--;
+      if (!sock) return;
+      h1Responses.delete(res);
+      const left = (h1Busy.get(sock) || 1) - 1;
+      if (left > 0) { h1Busy.set(sock, left); return; }
+      h1Busy.delete(sock);
+      // A response that was already streaming when the drain began went out
+      // with keep-alive; end the tunnel now rather than wait for the client.
+      if (draining) sock.end();
+    });
+  };
+
   const getServer = (pin = '', client = null) => {
     const mapKey = `${pin}\u0000${client || ''}`;
     let p = serverPromises.get(mapKey);
@@ -264,6 +332,19 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
     // asserted end-to-end through a real tunnel in mitm-integration.test.js,
     // so the cast is checked by a test rather than taken on trust.
     /** @type {any} */ (srv).keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
+    // Drain bookkeeping (see beginDrain above). Registered ahead of the proxy
+    // listener so a request is counted before anything can answer it.
+    srv.on('session', (session) => {
+      sessions.add(session);
+      session.once('close', () => sessions.delete(session));
+      if (draining) session.close();
+    });
+    srv.on('secureConnection', (sock) => {
+      if (sock.alpnProtocol === 'h2') return;
+      h1Sockets.add(sock);
+      sock.once('close', () => { h1Sockets.delete(sock); h1Busy.delete(sock); });
+    });
+    srv.on('request', trackRequest);
     srv.on('request', createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, forcedPin: pin || null, egress, clientUsage, forcedClient: client, dimensionUsage }));
     // Remote Control's real-time channel is a WebSocket (Upgrade handshake),
     // which never fires 'request' — only 'upgrade', with a raw socket instead
@@ -315,8 +396,16 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
     return p;
   };
 
-  return (req, clientSocket, head) => {
+  const handler = (req, clientSocket, head) => {
     clientSocket.on('error', () => {});
+    // Shutting down: no new tunnel of any kind. end() rather than destroy() so
+    // the status line reaches the client.
+    if (draining) {
+      try { clientSocket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n'); } catch { /* client already gone */ }
+      return;
+    }
+    tunnels.add(clientSocket);
+    clientSocket.once('close', () => tunnels.delete(clientSocket));
 
     // Auth gate — mirror the HTTP path: loopback is exempt, everything else must
     // present the proxy apiKey (or a clientKeys entry) via Proxy-Authorization.
@@ -444,6 +533,15 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, logDi
       srv.emit('connection', clientSocket);
     }).catch((err) => { log(`[TeamClaude] MITM ${host}: ${err.message}`); reply502Raw(clientSocket); clientSocket.destroy(); });
   };
+  // The drain controls ride on the listener itself: server.js registers this
+  // handler, and the shutdown code in index.js finds it again through
+  // server.listeners('connect') without either module holding a reference.
+  return Object.assign(handler, {
+    beginDrain,
+    closeTunnels,
+    /** Requests in flight inside this handler's tunnels. */
+    activeRequests: () => inFlight,
+  });
 }
 
 // The Basic username from a CONNECT's `Proxy-Authorization`, or null. This is

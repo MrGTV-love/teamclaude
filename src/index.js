@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 import { createWriteStream } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import net from 'node:net';
-import { loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConfigPath, getCrashLogPath, loadState, saveState } from './config.js';
+import { loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConfigPath, getCrashLogPath, loadState, saveState, saveStateGuarded, stateFingerprint } from './config.js';
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode } from './account-manager.js';
 import { validateAdaptiveConfig } from './adaptive-distribution.js';
@@ -40,7 +40,7 @@ import { renderStatus, formatPercent } from './status-renderer.js';
 import { sanitizeText } from './safe-text.js';
 import { ClientUsageTracker, UsageDimensionTracker } from './client-usage.js';
 import { buildClaudeEnvLines, bypassesAllHosts, clearSelfProxyEnvLines, encodePinComponent, mergeNoProxy, resolveClientMode } from './claude-env.js';
-import { serviceKind, installService, uninstallService, serviceStatus, renderService, logPath } from './service.js';
+import { serviceKind, installService, uninstallService, serviceStatus, renderService, logPath, resolveDrainSeconds } from './service.js';
 import { formatTerminalTitle, titleSequence, TITLE_STACK_PUSH, TITLE_STACK_POP } from './terminal-title.js';
 import { getUpstreamProxy, describeProxy, describeSelfProxy } from './upstream-proxy.js';
 import { startEventLoopMonitor } from './event-loop-monitor.js';
@@ -731,10 +731,62 @@ async function serverCommand() {
   // impatient user, or a signal racing the keypress — forces an immediate exit
   // instead of re-running teardown, which would re-arm server.close() and leak a
   // 'close' listener on the server each time (MaxListenersExceededWarning).
+  //
+  // Drain (KTD14): upstream destroyed every connection at once, which cut any
+  // streaming completion mid-reply — on a restart, every open Claude Code turn.
+  // Now state is saved, then the listener closes (new connections are refused,
+  // so a successor can bind the port straight away), and in-flight requests get
+  // up to `affinity.drainSeconds` to finish. The second save then carries what
+  // they recorded, unless a successor has written the state file since our
+  // first save: its copy is newer than ours and is left alone. A second signal
+  // still exits at once.
   let shuttingDown = false;
+
+  // In-flight requests, counted at the source: here for the base listener, and
+  // inside each MITM connect handler for its tunnels (whose terminating servers
+  // are not this http.Server). Not through the activity hooks: request ids are
+  // per listener and some paths report an end with no start, so an id-keyed
+  // count let a base request's end cancel a live MITM one.
+  //
+  // Keep-alive: Claude Code pools connections, and after server.close() it
+  // keeps sending new requests on sockets it already holds. Served with
+  // keep-alive, such a socket is never idle, and the drain ran to its bound and
+  // cut whatever was in flight there. So once shutting down, a response not yet
+  // started goes out with `Connection: close`, and a socket whose response was
+  // already streaming is ended as that response finishes. (HTTP/1.1 cannot say
+  // "close" once the headers are out, so a client reusing that socket in that
+  // very instant still sees it close — the same race any keep-alive timeout has.)
+  let baseInFlight = 0;
+  /** @type {Set<import('node:http').ServerResponse>} */
+  const baseResponses = new Set();
+  /** @type {Map<import('node:net').Socket, number>} */
+  const baseBusy = new Map();
+  server.prependListener('request', (req, res) => {
+    baseInFlight++;
+    baseResponses.add(res);
+    const sock = req.socket;
+    baseBusy.set(sock, (baseBusy.get(sock) || 0) + 1);
+    if (shuttingDown) res.shouldKeepAlive = false;
+    res.once('close', () => {
+      baseInFlight--;
+      baseResponses.delete(res);
+      const left = (baseBusy.get(sock) || 1) - 1;
+      if (left > 0) { baseBusy.set(sock, left); return; }
+      baseBusy.delete(sock);
+      if (shuttingDown) sock.end();
+    });
+  });
+  /** @type {Array<{ beginDrain: () => void, closeTunnels: () => void, activeRequests: () => number }>} */
+  const mitmDrains = server.listeners('connect').filter(l => typeof (/** @type {any} */ (l)).beginDrain === 'function').map(l => /** @type {any} */ (l));
+  const activeRequests = () => mitmDrains.reduce((n, m) => n + m.activeRequests(), baseInFlight);
+
   async function shutdown() {
     if (shuttingDown) process.exit(0); // second ctrl-c: stop waiting, just go
     shuttingDown = true;
+    const drainMs = resolveDrainSeconds(config) * 1000;
+    const deadline = Date.now() + drainMs;
+    for (const res of baseResponses) if (!res.headersSent) res.shouldKeepAlive = false;
+    for (const m of mitmDrains) m.beginDrain();
     try { tui?.stop(); } catch { /* terminal already restored */ }
     stopTitle();
     if (!tui) console.log('\n[TeamClaude] Shutting down...');
@@ -742,13 +794,54 @@ async function serverCommand() {
     warmer?.stop();
     eventLoopMonitor.stop();
     if (quotaSaveInterval) clearInterval(quotaSaveInterval);
-    await persistQuotaState();
-    // Don't linger waiting on keep-alive / streaming connections: actively
-    // destroy them so server.close() can complete promptly, and hard-exit after a
-    // short grace period in case anything still hangs.
+    // Saved BEFORE the listener closes: until then no successor can bind the
+    // port, so none can have written the state file in between, and the hash
+    // is of exactly the bytes we wrote.
+    const savedFingerprint = (await writeShutdownState()) || await stateFingerprint();
+    let closed = false;
+    server.close(() => { closed = true; });
+    // On Node >= 19, server.close() itself closes idle keep-alive sockets
+    // (httpServerPreClose -> closeIdleConnections). A socket with a request in
+    // progress is answered with `Connection: close` (above) and ends after it.
+    // MITM tunnels are not closed by this; mitmDrains handles them.
+
+    if (activeRequests() > 0 && drainMs > 0) {
+      console.log(`[TeamClaude] Draining ${activeRequests()} active request(s), up to ${drainMs / 1000}s...`);
+      while (activeRequests() > 0 && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(100, Math.max(1, deadline - Date.now()))));
+      }
+      const left = activeRequests();
+      if (left > 0) console.log(`[TeamClaude] Drain bound reached; closing ${left} request(s) still open`);
+      if (await writeShutdownState(savedFingerprint) === false) {
+        console.log('[TeamClaude] State file changed during the drain (a newer process?); not overwriting it');
+      }
+    }
+
+    // Whatever is left (streams past the bound, tunnels still open) is cut, and
+    // the process hard-exits after a short grace period in case anything hangs.
     setTimeout(() => process.exit(0), 2000).unref?.();
+    for (const m of mitmDrains) m.closeTunnels();
     server.closeAllConnections?.();
-    server.close(() => process.exit(0));
+    if (closed) process.exit(0);
+    server.once('close', () => process.exit(0));
+  }
+  // Save state through config.js's saveStateGuarded (temp file, fsync, 0600,
+  // rename over) and return the sha256 of the bytes written, null when the
+  // write failed, or false when `unlessChangedFrom` no longer matches the file
+  // (a successor wrote it). A periodic save already under way when the signal
+  // came can also land after our first save; that only makes us skip the
+  // second one, the safe side.
+  /**
+   * @param {string|null} [unlessChangedFrom]
+   * @returns {Promise<string|null|false>}
+   */
+  async function writeShutdownState(unlessChangedFrom) {
+    try {
+      return await saveStateGuarded({ quota: accountManager.exportQuotaState(), clients: clientUsage.export(), usageDimensions: dimensionUsage.export() }, unlessChangedFrom);
+    } catch (err) {
+      console.error(`[TeamClaude] Failed to save quota state: ${err.message}`);
+      return null;
+    }
   }
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
@@ -1599,10 +1692,13 @@ async function serviceCommand() {
   // config would silently be ignored and the service would serve a different
   // (or empty) account list than the CLI does.
   const configPath = process.env.TEAMCLAUDE_CONFIG || null;
+  // The unit's stop timeout must outlast the server's shutdown drain (KTD14),
+  // so it is sized from the configured bound. No config yet means the default.
+  const drainSeconds = resolveDrainSeconds(sub === 'install' || sub === 'print' ? await loadConfig().catch(() => null) : null);
 
   switch (sub) {
     case 'install': {
-      const res = await installService({ configPath });
+      const res = await installService({ configPath, drainSeconds });
       if (!res.ok) { console.error(`teamclaude service install failed: ${res.error}`); process.exit(1); }
       break;
     }
@@ -1612,7 +1708,7 @@ async function serviceCommand() {
       break;
     }
     case 'print':
-      process.stdout.write(renderService({ configPath }));
+      process.stdout.write(renderService({ configPath, drainSeconds }));
       break;
     case 'status': {
       const s = await serviceStatus();
