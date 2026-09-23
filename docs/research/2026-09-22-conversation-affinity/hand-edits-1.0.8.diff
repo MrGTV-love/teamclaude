@@ -1,0 +1,122 @@
+diff -ruN pristine/package/src/account-manager.js /Users/charlesabrooker/.nvm/versions/node/v24.4.1/lib/node_modules/@karpeleslab/teamclaude/src/account-manager.js
+--- pristine/package/src/account-manager.js	1985-10-26 03:15:00
++++ /Users/charlesabrooker/.nvm/versions/node/v24.4.1/lib/node_modules/@karpeleslab/teamclaude/src/account-manager.js	2026-07-23 17:46:02
+@@ -298,7 +298,16 @@
+ 
+     // Unified quotas (Claude Max) — utilization is already 0-1
+     if (q.unified5h != null && q.unified5h >= this.switchThreshold) return true;
+-    if (q.unified7d != null && q.unified7d >= this.switchThreshold) return true;
++    // The 7d unified-utilization header can read ~1.0 while Anthropic still
++    // serves the account (status "allowed") — usually because only the Sonnet
++    // weekly bucket, which real Sonnet traffic draws from, still has headroom.
++    // Don't hard-bench on the raw 7d number in that case, or a healthy account
++    // is dropped from rotation and the pool collapses to "all over threshold".
++    if (q.unified7d != null && q.unified7d >= this.switchThreshold
++        && q.unifiedStatus !== 'allowed'
++        && !(q.unified7dSonnet != null && q.unified7dSonnet < this.switchThreshold)) {
++      return true;
++    }
+ 
+     // Standard quotas (API key accounts)
+     if (q.tokensLimit != null && q.tokensRemaining != null) {
+diff -ruN pristine/package/src/server.js /Users/charlesabrooker/.nvm/versions/node/v24.4.1/lib/node_modules/@karpeleslab/teamclaude/src/server.js
+--- pristine/package/src/server.js	1985-10-26 03:15:00
++++ /Users/charlesabrooker/.nvm/versions/node/v24.4.1/lib/node_modules/@karpeleslab/teamclaude/src/server.js	2026-07-25 12:24:52
+@@ -13,6 +13,29 @@
+   'te', 'trailer', 'upgrade', 'proxy-authorization', 'proxy-authenticate',
+ ]);
+ 
++// Hold-and-retry window for the all-accounts-exhausted case: when the
++// shortest account cooldown is at most this many seconds, hold the client
++// connection and re-dispatch after it expires instead of returning 429.
++// Rationale: observed production dropouts are transient (<60s); 120 gives 2x
++// headroom while quota-style exhaustion (hours until reset) still 429s
++// immediately. Override via env for tuning without a code edit.
++const EXHAUSTED_HOLD_MAX_SECONDS = Math.max(0,
++  parseInt(process.env.TEAMCLAUDE_EXHAUSTED_HOLD_MAX_SECONDS ?? '120', 10) || 0);
++// Max hold cycles per request before falling through to the 429 — bounds the
++// connection-holding recursion so a persistent outage cannot pin sockets open
++// indefinitely.
++const EXHAUSTED_HOLD_CYCLES = Math.max(0,
++  parseInt(process.env.TEAMCLAUDE_EXHAUSTED_HOLD_CYCLES ?? '2', 10) || 0);
++// Per-retry ceiling on holding ONE client socket while a SINGLE account is in
++// cooldown. Distinct from EXHAUSTED_HOLD_* above, which covers the
++// all-accounts-down case and is what keeps a 429 off the client. Beyond this we
++// rotate accounts instead of sleeping: a retry-after longer than this is a real
++// quota window, and sleeping through it x maxRetries pinned sockets for minutes
++// (observed 2026-07-25: edge 429s carry NO retry-after, so the old 60s fallback
++// held 240s). Override via env for tuning without a code edit.
++const PER_RETRY_HOLD_MAX_SECONDS = Math.max(1,
++  parseInt(process.env.TEAMCLAUDE_PER_RETRY_HOLD_MAX_SECONDS ?? '15', 10) || 15);
++
+ export function createProxyServer(accountManager, config, hooks = {}, sx = null) {
+   const upstream = config.upstream || 'https://api.anthropic.com';
+   const proxyApiKey = config.proxy?.apiKey;
+@@ -210,6 +233,26 @@
+   // Select account, skipping any already tried (and failed) this request.
+   const account = accountManager.getActiveAccount(ctx.tried);
+   if (!account) {
++    const heldStatus = accountManager.getStatus();
++    const heldRetryAfter = computeRetryAfter(heldStatus.accounts);
++    // Hold-and-retry: a transient all-accounts cooldown is far shorter than a
++    // client-visible failure is expensive (the caller is typically an agent
++    // session that dies on this 429). When the shortest cooldown fits the hold
++    // window, wait it out server-side and re-dispatch — the same posture as
++    // the single-account 429 wait below. This branch runs before any response
++    // bytes are written, so holding is safe; EXHAUSTED_HOLD_CYCLES bounds the
++    // recursion so a long outage still falls through to the 429.
++    const holdCycles = ctx.holdCycles || 0;
++    if (heldRetryAfter <= EXHAUSTED_HOLD_MAX_SECONDS && holdCycles < EXHAUSTED_HOLD_CYCLES) {
++      ctx.holdCycles = holdCycles + 1;
++      const holdSeconds = heldRetryAfter + 1;
++      console.log(`[TeamClaude] All ${accountManager.accounts.length} accounts exhausted — holding ${holdSeconds}s (cycle ${ctx.holdCycles}/${EXHAUSTED_HOLD_CYCLES}) instead of failing the client`);
++      await new Promise(resolve => setTimeout(resolve, holdSeconds * 1000));
++      // Client may have disconnected during the wait
++      if (res.destroyed) return;
++      ctx.tried.clear();
++      return forwardRequest(req, res, body, accountManager, upstream, 0, hooks, reqId, ctx, logDir, sx, useSx);
++    }
+     ctx.status = 429;
+     ctx.account = '(none available)';
+     const status = accountManager.getStatus();
+@@ -307,7 +350,20 @@
+       // otherwise bypass the retry cap — setTimeout returns immediately and
+       // markRateLimited would set rateLimitedUntil in the past.
+       let retryAfter = parseInt(upstreamRes.headers.get('retry-after'), 10);
+-      if (Number.isNaN(retryAfter)) retryAfter = 60;
++      // Two different 429s arrive here and they need opposite handling:
++      //  - Account quota: carries anthropic-ratelimit-* and/or retry-after.
++      //    Waiting is meaningful, and another account may well be fine.
++      //  - Header-less: NO retry-after, NO anthropic-ratelimit-*, only
++      //    x-should-retry. Upstream rejected the request without publishing a
++      //    quota window. One confirmed cause (2026-07-25) is request SHAPE:
++      //    a subscription OAuth request lacking the expected Claude Code
++      //    system prompt is 429'd this way, and it 429s identically on every
++      //    account. Whatever the cause, no quota window was published, so
++      //    sleeping a guessed interval and re-trying the SAME account buys
++      //    nothing -- rotate and let the client's own backoff decide.
++      const isHeaderlessRejection = Number.isNaN(retryAfter)
++        && Object.keys(rateLimitHeaders).length === 0;
++      if (Number.isNaN(retryAfter)) retryAfter = 2;
+       retryAfter = Math.min(Math.max(retryAfter, 1), 300);
+       // Discard the 429 response body
+       await upstreamRes.body?.cancel();
+@@ -332,6 +388,18 @@
+ 
+       if (switchingToSx) {
+         console.log(`[TeamClaude] 429 on "${account.name}" — retrying via sx.org (fresh egress IP)`);
++      } else if (isHeaderlessRejection || retryAfter > PER_RETRY_HOLD_MAX_SECONDS) {
++        // Rotate instead of sleeping. Either upstream published no quota window
++        // (so a guessed sleep on the same account buys nothing), or the wait is
++        // longer than we may hold one client socket. Either way move on:
++        // EXHAUSTED_HOLD_* above still shields the client from seeing a 429 for
++        // as long as any account is only briefly cooling down.
++        const why = isHeaderlessRejection
++          ? 'no retry-after and no ratelimit headers — no quota window published, sleeping would not help'
++          : `retry-after ${retryAfter}s exceeds ${PER_RETRY_HOLD_MAX_SECONDS}s per-retry hold cap`;
++        console.log(`[TeamClaude] 429 on "${account.name}" — ${why}; throttling and re-dispatching`);
++        accountManager.markRateLimited(account.index, retryAfter);
++        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, nextUseSx);
+       } else {
+         console.log(`[TeamClaude] 429 on "${account.name}" — waiting ${retryAfter}s before retry`);
+         await new Promise(resolve => setTimeout(resolve, retryAfter * 1000));
