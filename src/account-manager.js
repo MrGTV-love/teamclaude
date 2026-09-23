@@ -705,6 +705,31 @@ export class AccountManager {
     return !!(account?.pausedUntil && now < account.pausedUntil);
   }
 
+  /** True while an account is on either kind of 429 hold: a throttle pause
+   * (isPaused) or a quota hold (markRateLimited: status 'throttled' with an
+   * unexpired rateLimitedUntil). Read-only; the request record uses it to tell
+   * a 429 that hit a request sent before the hold began. */
+  isHeld(index, now = Date.now()) {
+    if (this.isPaused(index, now)) return true;
+    const account = this.accounts[index];
+    return !!(account?.status === 'throttled' && account.rateLimitedUntil && now < account.rateLimitedUntil);
+  }
+
+  /** When the account's current hold began: the earliest start among the holds
+   * still active at `now` (throttle pause and quota hold), or null when none
+   * is. Extending or re-arming a hold that still stands keeps its start, so a
+   * hold is identified by when it began. Read-only; the request record uses it
+   * to tell a 429 on a request sent before that hold began (KTD13). */
+  holdStartedAt(index, now = Date.now()) {
+    const account = this.accounts[index];
+    if (!account) return null;
+    const starts = [];
+    if (this.isPaused(index, now) && account.pausedSince != null) starts.push(account.pausedSince);
+    if (account.status === 'throttled' && account.rateLimitedUntil && now < account.rateLimitedUntil
+        && account.rateLimitedSince != null) starts.push(account.rateLimitedSince);
+    return starts.length ? Math.min(...starts) : null;
+  }
+
   pauseAccount(index, seconds, throttledLoad = null) {
     const account = this.accounts[index];
     if (!account) return;
@@ -719,6 +744,9 @@ export class AccountManager {
     this.concurrencyLearner.noteThrottled(index,
       Number.isFinite(throttledLoad) ? throttledLoad : this._adaptiveLoad(account));
     const until = Date.now() + seconds * 1000;
+    // A pause that no longer stands starts a new hold; extending one keeps its
+    // start (see holdStartedAt).
+    if (!this.isPaused(index)) account.pausedSince = Date.now();
     account.pausedUntil = Math.max(account.pausedUntil || 0, until);
     // Arm the ramp to begin when the pause ends: while paused, admit() holds on
     // the pause branch; once it lifts, _rampCap counts from here and releases the
@@ -3771,6 +3799,11 @@ export class AccountManager {
     // Same guard as pauseAccount: a NaN hold would throttle the account with a
     // rateLimitedUntil that never compares as expired.
     if (!Number.isFinite(retryAfterSeconds) || retryAfterSeconds <= 0) return;
+    // Re-arming a quota hold that still stands keeps its start (holdStartedAt);
+    // throttledAt below moves on every re-arm, for the probe floor.
+    if (!(account.status === 'throttled' && account.rateLimitedUntil && Date.now() < account.rateLimitedUntil)) {
+      account.rateLimitedSince = Date.now();
+    }
     account.status = 'throttled';
     account.rateLimitedUntil = Date.now() + (retryAfterSeconds * 1000);
     // Marks when the hold was (re-)armed: a revalidation probe is allowed only

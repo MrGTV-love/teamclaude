@@ -3,7 +3,13 @@ import https from 'node:https';
 import { timingSafeEqual } from 'node:crypto';
 import { createWriteStream, mkdirSync, writeSync } from 'node:fs';
 import { readdir, stat, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { getConfigPath } from './config.js';
+import { currentVersion } from './updater.js';
+import {
+  createRequestContext, buildRecord, createRequestLogWriter, hashConversationKey, classifyPath,
+  classify429Kind, note429, noteAttempt, noteErrorBody, noteUsage,
+} from './request-record.js';
 import { ensureCerts, createConnectHandler, mitmHosts } from './mitm.js';
 import { patchAccountUuid } from './account-uuid-rewrite.js';
 import { sanitizeToolPairs } from './tool-pair-sanitize.js';
@@ -332,6 +338,9 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
       logDir = null;
     }
   }
+  // The per-request JSONL record (KTD13), separate from the `logDir` dumps
+  // above and on by default. Shared with the MITM listeners through `config`.
+  const requestLog = requestLogFor(config);
 
   const requestHandler = async (req, res) => {
     try {
@@ -615,9 +624,12 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   // Opt-in egress pin: null unless config.egress.pin is set, and then shared by
   // the base listener and the MITM one so both honour the same hold.
   const egress = createEgressGuard(config, logLine);
-  const forward = createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, egress, clientUsage, dimensionUsage });
+  const forward = createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, egress, clientUsage, dimensionUsage, requestLog });
   const server = http.createServer(requestHandler);
   server.keepAliveTimeout = KEEP_ALIVE_TIMEOUT_MS;
+  // Release the descriptor; a later write (a listener outliving the server)
+  // reopens it, so this cannot strand a shared writer.
+  if (requestLog) server.on('close', () => requestLog.close());
 
   // What bounds a directory of one-shot dumps is deleting the expired ones, not
   // rotating a growing file. Swept once at startup, because a backlog is usually
@@ -974,9 +986,14 @@ export function clientSessionId(headers) {
  * @param {Object|null} [opts.clientUsage]
  * @param {string|null} [opts.forcedClient]
  * @param {Object|null} [opts.dimensionUsage]
+ * @param {ReturnType<typeof createRequestLogWriter>|null} [opts.requestLog] the
+ *   per-request JSONL writer; omitted = the one shared for `config`, null = none
  */
-export function createProxyRequestListener({ accountManager, upstream, logDir = null, hooks = {}, sx = null, holdMs = 0, config = {}, forcedPin = null, egress = null, clientUsage = null, forcedClient = null, dimensionUsage = null }) {
+export function createProxyRequestListener({ accountManager, upstream, logDir = null, hooks = {}, sx = null, holdMs = 0, config = {}, forcedPin = null, egress = null, clientUsage = null, forcedClient = null, dimensionUsage = null, requestLog = undefined }) {
   let counter = 0;
+  // The per-request JSONL writer (KTD13): shared per config, so the MITM
+  // listeners built from the same config land in the same file.
+  const recordLog = requestLog === undefined ? requestLogFor(config) : requestLog;
   return async (req, res) => {
     // The activity entry this request opened, while it is still open. Every
     // consumer holds the row until it is told the request ended, so exactly one
@@ -984,6 +1001,21 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
     // outer catch tells an entry it still has to account for from one that is
     // already closed.
     let openEntry = null;
+    // The request's one JSONL record. Created on arrival; written by exactly
+    // one of: the request `finally`, the early refusals (dot-segment 400,
+    // egress 503, unknown-pin 404s), the blocked-model return, the 413 return,
+    // the outer catch (KTD13). `written` is what keeps a hook that throws out
+    // of the `finally` from producing a second record in the outer catch.
+    const record = recordLog ? createRequestContext({
+      routingMode: resolveAffinityEnabled(config) ? 'affinity' : 'baseline',
+      forkVersion: forkVersion(),
+      path: classificationPath(req.url || ''),
+    }) : null;
+    const writeRecord = () => {
+      if (!record || record.written) return;
+      record.written = true;
+      try { recordLog.write(buildRecord(record)); } catch { /* the writer never throws; belt and braces */ }
+    };
     try {
       // Refused before any path-prefix classification below, so each of those
       // sees the path upstream will see (see hasDotSegment). Logged like the
@@ -995,6 +1027,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Request path must not contain dot-segments' } }));
         recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
+        if (record) { record.status = 400; writeRecord(); }
         return;
       }
 
@@ -1008,6 +1041,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       if (isEventLog && eventLogging === 'block') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end('{}');
+        if (record) { record.status = 200; writeRecord(); }
         return;
       }
       const hideActivity = isEventLog && eventLogging !== 'show';
@@ -1019,9 +1053,13 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // the one path every request takes, MITM included.
       if (egress?.enabled()) {
         const state = await egress.waitUntilPinned({ isAborted: () => clientGone(res) });
-        if (clientGone(res)) return;
+        if (clientGone(res)) {
+          if (record) { record.status = 499; record.clientAbort = true; writeRecord(); }
+          return;
+        }
         if (!state.ok) {
           recordEarlyOutcome(accountManager, { sessionId: clientSessionId(req.headers) }, req.url, false);
+          if (record) { record.status = 503; writeRecord(); }
           res.writeHead(503, { 'Content-Type': 'application/json', 'retry-after': '30' });
           res.end(JSON.stringify({
             type: 'error',
@@ -1035,7 +1073,13 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       }
       // Client token refresh: pass through untouched (the proxy manages its own
       // tokens via ensureTokenFresh; rewriting client refreshes would conflict).
-      if (req.method === 'POST' && req.url === '/v1/oauth/token') { await relayRaw(req, res, upstream, sx, resolveMaxBodyBytes(config)); return; }
+      if (req.method === 'POST' && req.url === '/v1/oauth/token') {
+        // R10: a pass-through with no pool account still logs one record,
+        // taken when the response closes (see noteRelayOutcome).
+        if (record) res.once('close', () => noteRelayOutcome(record, res, writeRecord));
+        await relayRaw(req, res, upstream, sx, resolveMaxBodyBytes(config));
+        return;
+      }
       // Account pin: a request to `/tc-acct/<name-or-index>/...` (e.g. via
       // ANTHROPIC_BASE_URL=http://host:port/tc-acct/deepseek) is forced onto that
       // one account, bypassing rotation. Used by the keep-warm scheduler and for
@@ -1071,6 +1115,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
           res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: `Unknown account pin "${shown}"` } }));
           recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
+          if (record) { record.status = 404; writeRecord(); }
           return;
         }
         req.url = afterPrefix.slice(tokenEnd);
@@ -1098,7 +1143,15 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // moving past it would turn an unknown TC_ACCT pin on an identity-plane
       // request into a 404 that it does not return today.
       const classifiedPath = classificationPath(req.url);
-      if (CLIENT_CREDENTIAL_PATHS.some((p) => classifiedPath.startsWith(p))) { await relayStream(req, res, upstream, sx); return; }
+      if (CLIENT_CREDENTIAL_PATHS.some((p) => classifiedPath.startsWith(p))) {
+        // relayStream only wires the pipes and returns; the record waits for
+        // the response to close so it carries upstream's real status.
+        if (record) {
+          res.once('close', () => noteRelayOutcome(record, res, writeRecord));
+        }
+        relayStream(req, res, upstream, sx);
+        return;
+      }
 
       // MITM-mode pin. A CONNECT carrying `Proxy-Authorization: Basic <acct>:…`
       // has no URL to hang a `/tc-acct/` prefix on — the path inside the tunnel
@@ -1115,11 +1168,14 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
           res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: `Unknown account pin "${forcedPin}" (from TC_ACCT)` } }));
           recordEarlyOutcome(accountManager, { sessionId }, req.url, true);
+          if (record) { record.status = 404; writeRecord(); }
           return;
         }
       }
 
       const reqId = ++counter;
+      // Re-read now the pin prefix is stripped: the class names the path upstream sees.
+      if (record) record.pathClass = classifyPath(classificationPath(req.url || ''));
       // Claude Code tags each session's requests with this header (present on
       // /v1/messages and count_tokens). Read from headers up front so it drives
       // session-aware routing (issue #109) and colors the TUI activity stream.
@@ -1149,6 +1205,11 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         // and say so; the request is torn down once the answer is out.
         if (bodyBytes > maxBodyBytes) {
           await refuseOversizedBody(req, res);
+          if (record) {
+            record.status = 413;
+            record.model = modelFinder.done ? modelFinder.value : null;
+            writeRecord();
+          }
           openEntry = null;   // this path owns the close below; the outer catch must not repeat it
           if (!hideActivity) hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: '(too large)', status: 413, model: modelFinder.done ? modelFinder.value : null, sessionId, pinned: pinnedIndex != null });
           return;
@@ -1183,6 +1244,10 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       const provider = providerForPath(req.url);
       const conversation = sessionId && provider === DEFAULT_PROVIDER ? conversationDigest(body) : null;
       const pinKey = pinKeyFor(sessionId, conversation);
+      if (record) {
+        record.model = model;
+        record.conversationKeyHash = hashConversationKey(pinKey);
+      }
 
       // Model blocklist (issue #116): reject a request for a blocked model right
       // here instead of forwarding it. A model no account can serve (e.g. Fable
@@ -1196,6 +1261,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
           res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: `Model "${model}" is blocked by teamclaude (matched "${blockedBy}").` } }));
         }
         recordEarlyOutcome(accountManager, { pinKey }, req.url, true);
+        if (record) { record.status = 400; writeRecord(); }
         openEntry = null;   // this path owns the close below; the outer catch must not repeat it
         hooks.onRequestEnd?.(reqId, { method: req.method, path: req.url, account: '(blocked)', status: 400, model, sessionId });
         return;
@@ -1222,7 +1288,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // are dropped with the other proxy-control headers.
       const stripHeaders = usageDimensionHeaderNames(config.proxy);
 
-      const ctx = { account: null, status: null, tried: new Set(), reauthed: new Set(), model, advisorModel, pinnedIndex, provider, holdBudgetMs: holdMs, pinKey, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config) };
+      const ctx = { account: null, status: null, tried: new Set(), reauthed: new Set(), model, advisorModel, pinnedIndex, provider, holdBudgetMs: holdMs, pinKey, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), record };
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -1267,6 +1333,14 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         // status of a row whose client will never read anything. It says
         // nothing about abandonment: that is still marked where it is observed.
         if (requestAbort.signal.aborted) ctx.status = 499;
+        // The one record for this request, written before any hook below can
+        // throw. clientAbort covers both ways a departure is observed: the
+        // request signal, and the stream loop that saw the socket go first.
+        if (record) {
+          record.status = ctx.status;
+          record.clientAbort = requestAbort.signal.aborted || !!ctx.abandoned;
+          writeRecord();
+        }
         // null = record nothing: the client walked away (neither an answer nor a
         // starvation), or this was not a completion at all. Abandonment is
         // observed where it happens, never inferred here: the proxy destroys the
@@ -1282,6 +1356,16 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       }
     } catch (err) {
       reportFailure('[TeamClaude] Unhandled error:', err);
+      // The request's record, unless an exit above already wrote it (a hook
+      // that throws out of the inner `finally` lands here after the write).
+      // Same status reading as the activity entry below.
+      if (record && !record.written) {
+        try {
+          record.status = res.headersSent || clientGone(res) ? 499 : 502;
+          record.clientAbort = clientGone(res);
+        } catch { /* a record with no status still beats none */ }
+        writeRecord();
+      }
       // Close the activity entry. Only the inner path has a `finally`, so a
       // throw above it opens a row that nothing else will ever close, and every
       // consumer holds an open row indefinitely: the TUI keeps it in `active`
@@ -1821,6 +1905,70 @@ export function resolveLogMaxBodyBytes(config) {
   const max = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw;
   if (max === 0) return 0;
   return Number.isFinite(max) && max > 0 ? max : DEFAULT_LOG_MAX_BODY_BYTES;
+}
+
+// The fork switch (KTD4). Off is the baseline (KTD12): upstream 1.1.21 routing
+// plus the request log. Only a literal `true` turns it on, so a typo leaves the
+// proxy on the routing it has always had.
+export function resolveAffinityEnabled(config) {
+  return config?.affinity?.enabled === true;
+}
+
+// The per-request JSONL log (KTD13). On by default and independent of
+// `affinity.enabled`, because the baseline it is measured against is the fork
+// with this log on and the new routing off (KTD12). `affinity.requestLog: false`
+// (or `{ enabled: false }`) turns it off. Default file: beside the config.
+const DEFAULT_REQUEST_LOG_MAX_BYTES = 50 * 1024 * 1024;
+const DEFAULT_REQUEST_LOG_KEEP = 5;
+export const REQUEST_LOG_FILENAME = 'teamclaude-requests.jsonl';
+
+/**
+ * @param {any} config
+ * @param {{underTestRunner?: boolean}} [opts] Under `node --test` only an
+ *   explicit path is used: the default path is the operator's real config
+ *   directory, and a test suite that builds servers must not write baseline
+ *   records into it.
+ * @returns {{enabled: boolean, path: string|null, maxBytes: number, keep: number}}
+ */
+export function resolveRequestLog(config, { underTestRunner = !!process.env.NODE_TEST_CONTEXT } = {}) {
+  const raw = config?.affinity?.requestLog;
+  const opts = raw && typeof raw === 'object' ? raw : {};
+  const num = (v) => (typeof v === 'string' && v.trim() !== '' ? Number(v) : v);
+  const maxBytes = num(opts.maxBytes);
+  const keep = num(opts.keep);
+  const explicitPath = typeof opts.path === 'string' && opts.path.trim() !== '' ? opts.path : null;
+  const path = explicitPath ?? (underTestRunner ? null : join(dirname(getConfigPath()), REQUEST_LOG_FILENAME));
+  return {
+    enabled: raw !== false && opts.enabled !== false && path != null,
+    path,
+    maxBytes: Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : DEFAULT_REQUEST_LOG_MAX_BYTES,
+    keep: Number.isInteger(keep) && keep >= 0 ? keep : DEFAULT_REQUEST_LOG_KEEP,
+  };
+}
+
+// One writer per config object, so the base listener and every MITM listener
+// built from the same config append to the same file through the same
+// rotation. Settled on first use: a reload that changes requestLog applies on
+// restart.
+/** @type {WeakMap<object, ReturnType<typeof createRequestLogWriter>|null>} */
+const requestLogWriters = new WeakMap();
+
+/** @param {any} config */
+export function requestLogFor(config) {
+  if (!config || typeof config !== 'object') return null;
+  if (requestLogWriters.has(config)) return requestLogWriters.get(config);
+  const settings = resolveRequestLog(config);
+  const writer = settings.enabled
+    ? createRequestLogWriter({ path: settings.path, maxBytes: settings.maxBytes, keep: settings.keep, warn: (m) => reportFailure(m) })
+    : null;
+  requestLogWriters.set(config, writer);
+  return writer;
+}
+
+let forkVersionMemo;
+function forkVersion() {
+  if (forkVersionMemo === undefined) forkVersionMemo = currentVersion();
+  return forkVersionMemo;
 }
 
 // Cap on a buffered request body. The forward path buffers the whole body so
@@ -2429,6 +2577,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
 
   // Track which account handles this request
   ctx.account = account.name;
+  noteAttempt(ctx.record, account, retryCount);
   // Pin this conversation to the serving account for the model's weekly bucket
   // (for affinity) and keep it "active" in the running-sessions readout. Passive
   // when distribution is off.
@@ -2549,7 +2698,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // clientGone — so this is a pure abandonment exit. It fires while an account
     // is paused or ramping, which is exactly when clients give up, so leaving it
     // unmarked clustered false positives where the signal is read hardest.
-    if (!await accountManager.admit(account.index, () => clientGone(res))) { ctx.abandoned = true; return; }
+    const admitStartedAt = Date.now();
+    const admitted = await accountManager.admit(account.index, () => clientGone(res));
+    if (ctx.record) ctx.record.queueWaitMs += Date.now() - admitStartedAt;
+    if (!admitted) { ctx.abandoned = true; return; }
     // This request may have selected the account before another in-flight request
     // observed an entitlement denial. Re-check after admission, when the queued
     // request is about to send, so the cooldown also drains that preselected
@@ -2561,6 +2713,14 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     }
     let upstreamRes;
     let admittedLoad = 0;
+    // Whether the account was on hold when this request left: a throttle pause
+    // (pauseAccount) or a quota hold (markRateLimited). A 429 that comes back
+    // to find a hold the request did not leave under hit a request sent before
+    // that hold began: routing could not have prevented it, so the record
+    // counts it apart (KTD13). admit() holds sends during a pause and
+    // selection skips a quota-held account, so "not held at send, held at
+    // arrival" is exactly that case.
+    const sentAt = Date.now();
     try {
       upstreamRes = await upstreamFetch(upstreamUrl, {
         method,
@@ -2620,12 +2780,19 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       // together they turned one request's problem into a fleet-wide stall
       // (#288). A throttle, by contrast, always carries the headers.
       const requestScoped = retryAfterHeader == null && Object.keys(rateLimitHeaders).length === 0;
+      // Read before this 429's own pause or hold below: one already standing
+      // now was begun by another request after this one was sent.
+      const inflightAtPause = !!ctx.record && inflightAtPauseFor(accountManager, account.index, sentAt);
       // The body is diagnostic for a request-scoped refusal (it names the
-      // reason) and noise otherwise.
+      // reason) and noise otherwise — except to the request record, which keeps
+      // its type, code and request id (never the message) from every 429.
       let refusal = '';
-      if (requestScoped) {
+      if (requestScoped || ctx.record) {
         const raw = await readErrorBody(upstreamRes.body).catch(() => null);
-        try { refusal = raw ? String(JSON.parse(raw.toString('utf8'))?.error?.message || '') : ''; } catch { refusal = ''; }
+        noteErrorBody(ctx.record, raw);
+        if (requestScoped) {
+          try { refusal = raw ? String(JSON.parse(raw.toString('utf8'))?.error?.message || '') : ''; } catch { refusal = ''; }
+        }
       } else {
         await upstreamRes.body?.cancel();
       }
@@ -2656,6 +2823,12 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         || codexAccountSpent;
       const fableRejected = rl['anthropic-ratelimit-unified-7d_oi-status'] === 'rejected' && !generalRejected;
       const codexFamilyRejected = spentCodexWindows.length > 0 && !generalRejected;
+      // R12: which limit this was, in the plan's kinds, read from the same
+      // headers the branches below act on. U4 refines the policy, not this.
+      if (ctx.record) {
+        note429(ctx.record, classify429Kind(rl, { retryAfterPresent: retryAfterHeader != null, spentCodexWindows }),
+          { inflightAtPause });
+      }
       if ((generalRejected || fableRejected || codexFamilyRejected) && retryCount < maxRetries) {
         // A Fable-only rejection leaves the account fine for other models, so we
         // do NOT throttle it globally — the recorded Fable utilization makes
@@ -2916,6 +3089,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // account left, the no-account branch reports a proxy error instead.
     if (upstreamRes.status === 403 && !res.headersSent) {
       const responseBody = await readErrorBody(upstreamRes.body);
+      noteErrorBody(ctx.record, responseBody);
       const entitlementDenied = account.type === 'oauth'
         && responseBody != null
         && isOAuthEntitlementDenied(responseBody);
@@ -3016,7 +3190,8 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       const l = getLog();
       const bw = l ? l.bodyWriter('RESPONSE BODY (streamed)', contentType) : null;
       try {
-        await streamResponse(upstreamRes.body, res, account.index, accountManager, bw, ctx.onUsage, ctx.pinKey, ctx.model);
+        await streamResponse(upstreamRes.body, res, account.index, accountManager, bw, ctx.onUsage, ctx.pinKey, ctx.model,
+          ctx.record ? (usage) => noteUsage(ctx.record, usage) : null);
         // Reached only when the stream completed. A stream that dies upstream
         // throws out of streamResponse, so it never marks itself delivered —
         // which is the failure the token counters cannot see, since a stream
@@ -3031,7 +3206,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       l?.end();
     } else {
       const buf = Buffer.from(await upstreamRes.arrayBuffer());
-      extractUsageFromBody(buf, account.index, accountManager, ctx.onUsage, ctx.pinKey, ctx.model);
+      extractUsageFromBody(buf, account.index, accountManager, ctx.onUsage, ctx.pinKey, ctx.model,
+        ctx.record ? (usage) => noteUsage(ctx.record, usage) : null);
+      // An error answer relayed as-is: the record keeps its type, code and
+      // request id, never its message (KTD13).
+      if (upstreamRes.status >= 400) noteErrorBody(ctx.record, buf);
       const l = getLog();
       if (l) { l.body('RESPONSE BODY', buf, contentType); l.end(); }
       res.end(buf);
@@ -3192,8 +3371,12 @@ export function readWithIdleTimeout(reader, ms) {
 
 /**
  * Stream an SSE response to the client, parsing usage data along the way.
+ * `onRecordedUsage` receives the merged usage at the same point it is handed
+ * to `recordTokenUsage` — every exit, a client abort included — so the request
+ * record carries the usage seen so far.
+ * @param {((usage: Record<string, any>) => void)|null} [onRecordedUsage]
  */
-export async function streamResponse(webStream, res, accountIndex, accountManager, bodyWriter, onUsage = null, pinKey = null, model = null) {
+export async function streamResponse(webStream, res, accountIndex, accountManager, bodyWriter, onUsage = null, pinKey = null, model = null, onRecordedUsage = null) {
   const reader = webStream.getReader();
   // A client that leaves while upstream is silent must not hold the pending
   // read — and with it the upstream socket and its admission permit — until
@@ -3275,6 +3458,8 @@ export async function streamResponse(webStream, res, accountIndex, accountManage
     // and recording those would report an observation that never happened.
     if (Object.keys(merged).length) {
       accountManager.recordTokenUsage(accountIndex, pinKey, model, merged);
+      // Guarded: the record is diagnostics, and must not cost the stream its cleanup below.
+      try { onRecordedUsage?.(merged); } catch { /* never fails the request */ }
     }
     // Cancel upstream reader to stop consuming data nobody needs (and, on the
     // timeout path, to destroy the dead socket so the pool drops it).
@@ -3403,7 +3588,7 @@ function parseSSEDataLine(line, accountIndex, accountManager, onUsage = null, me
   }
 }
 
-function extractUsageFromBody(buffer, accountIndex, accountManager, onUsage = null, pinKey = null, model = null) {
+function extractUsageFromBody(buffer, accountIndex, accountManager, onUsage = null, pinKey = null, model = null, onRecordedUsage = null) {
   try {
     const json = JSON.parse(buffer.toString());
     if (json.usage) {
@@ -3420,6 +3605,7 @@ function extractUsageFromBody(buffer, accountIndex, accountManager, onUsage = nu
       accountManager.updateUsage(accountIndex, usage.input_tokens, usage.output_tokens);
       onUsage?.(usage.input_tokens || 0, usage.output_tokens || 0);
       accountManager.recordTokenUsage(accountIndex, pinKey, model, usage);
+      onRecordedUsage?.(usage);
     }
   } catch {
     // not JSON or no usage
@@ -3717,4 +3903,39 @@ export function computeRetryAfter(accountManager, candidates, model = null) {
   return soonest === Infinity
     ? UNTIMED_RETRY_AFTER_SECONDS
     : Math.max(1, Math.ceil(soonest / 1000));
+}
+
+/**
+ * Whether a 429 arriving at `now` on account `index` hit a request sent before
+ * that account's current hold began (KTD13, Success Criteria): the account is
+ * held now, and every hold still standing began after `sentAt`. A request sent
+ * while the current hold already stood counts as routing's own 429.
+ * @param {any} accountManager
+ * @param {number} index
+ * @param {number} sentAt
+ * @param {number} [now]
+ * @returns {boolean}
+ */
+export function inflightAtPauseFor(accountManager, index, sentAt, now = Date.now()) {
+  if (typeof accountManager?.holdStartedAt !== 'function') return false;
+  const started = accountManager.holdStartedAt(index, now);
+  return started != null && started > sentAt;
+}
+
+/**
+ * Close out a pass-through relay's request record. Called from the response's
+ * 'close' event: a client that leaves early closes it before any reply is
+ * written, so the state read here is the state at departure. A later write
+ * onto the dead response (relayRaw writes after its await) cannot change it.
+ * Upstream's status when a response went out, 499 when the client left before
+ * one did (as every other abort exit records), and the client-abort flag when
+ * the response did not finish.
+ * @param {any} record
+ * @param {import('node:http').ServerResponse} res
+ * @param {() => void} writeRecord
+ */
+function noteRelayOutcome(record, res, writeRecord) {
+  record.status = res.headersSent ? res.statusCode : 499;
+  if (!res.writableFinished) record.clientAbort = true;
+  writeRecord();
 }
