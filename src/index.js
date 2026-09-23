@@ -9,7 +9,8 @@ import { loadOrCreateConfig, loadConfig, saveConfig, atomicConfigUpdate, getConf
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode } from './account-manager.js';
 import { validateAdaptiveConfig } from './adaptive-distribution.js';
-import { createProxyServer } from './server.js';
+import { createProxyServer, resolveRequestLog } from './server.js';
+import { runLogSummary } from './log-summary.js';
 import { importCredentials, loginOAuth, loginOAuthWithPastedCode, fetchProfile, refreshAccessToken, isTokenExpiringSoon } from './oauth.js';
 import {
   sameIdentity,
@@ -178,6 +179,9 @@ switch (command) {
   case 'routes':
     await routeCommand();
     process.exit(0);
+    break;
+  case 'log':
+    process.exit(await logCommand());
     break;
   case 'update':
     await updateCommand();
@@ -2120,6 +2124,19 @@ async function setDisabledCommand(disabled) {
 
 // ── help ────────────────────────────────────────────────────
 
+// ── log ─────────────────────────────────────────────────────
+
+// Read-only: loadConfig (not loadOrCreateConfig) so a summary never writes a
+// config. The path is the one the server writes (resolveRequestLog), taken
+// even when the log is switched off so an older file can still be read, and
+// with the test-runner guard off: that guard keeps tests from WRITING beside
+// the operator's config, and reading beside a test's own config is harmless.
+async function logCommand() {
+  const config = (await loadConfig()) || {};
+  const { path } = resolveRequestLog(config, { underTestRunner: false });
+  return runLogSummary(args.slice(1), { defaultPath: path });
+}
+
 function showHelp() {
   console.log(`TeamClaude - Multi-account Claude proxy
 
@@ -2179,6 +2196,11 @@ Commands:
   warmup rolling HH:MM --timezone Area/City
                       Anchor a continuous five-hour reset cadence in an IANA zone
   api <path>          Call an API endpoint with account credentials
+  log summary [--since <dur|iso>] [--until <dur|iso>] [--path <file>] [--json]
+                      Summarize the per-request log by routing mode: 429s per
+                      account (gated / not gated), switches per conversation,
+                      conversations kept on their start account, cache-read
+                      share. Durations like 30m, 6h, 7d; times shown local
   update              Check npm for a newer teamclaude and install it
   version             Print the installed version
   help                Show this help

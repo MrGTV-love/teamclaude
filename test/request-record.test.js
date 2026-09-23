@@ -243,3 +243,29 @@ test('a live log moved away mid-run: writes land in a new file at the path, rota
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('count429ByAccount charges each 429 to the account that returned it', () => {
+  const rc = createRequestContext({ path: '/v1/messages' });
+  assert.deepEqual(buildRecord(rc).count429ByAccount, {});
+  noteAttempt(rc, { index: 0, name: 'x' }, 0);
+  note429(rc, 'throttle', { inflightAtPause: true });
+  noteAttempt(rc, { index: 1, name: 'y' }, 1);
+  note429(rc, 'request_scoped');
+  noteAttempt(rc, { index: 2, name: 'z' }, 2);
+  const rec = buildRecord(rc);
+  assert.equal(rec.account, 'z');
+  assert.deepEqual(rec.count429ByAccount, {
+    x: { quota_5h: 0, quota_7d: 0, throttle: 1, request_scoped: 0, inflightAtPause: 1 },
+    y: { quota_5h: 0, quota_7d: 0, throttle: 0, request_scoped: 1, inflightAtPause: 0 },
+  });
+});
+
+test('a headerless 429 is never counted as in flight at a hold (only throttle and quota can be)', () => {
+  const rc = createRequestContext({ path: '/v1/messages' });
+  noteAttempt(rc, { index: 0, name: 'x' }, 0);
+  note429(rc, 'request_scoped', { inflightAtPause: true });
+  note429(rc, 'throttle', { inflightAtPause: true });
+  const rec = buildRecord(rc);
+  assert.equal(rec.count429InflightAtPause, 1);
+  assert.equal(rec.count429ByAccount.x.inflightAtPause, 1);
+});

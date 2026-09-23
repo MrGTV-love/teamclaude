@@ -50,6 +50,9 @@ export const LIMIT_KINDS = Object.freeze(['quota_5h', 'quota_7d', 'throttle', 'r
  * @property {number} count429InflightAtPause 429s that hit a request sent before
  *   that account's current hold began — a throttle pause or a quota hold
  *   (routing cannot prevent these)
+ * @property {Record<string, Record<LimitKind|'inflightAtPause', number>>} count429ByAccount
+ *   the same 429s, charged to the account that returned each one (the Success
+ *   Criteria are per account, and a hop's 429 is not the serving account's)
  * @property {'baseline'|'affinity'} routingMode affinity.enabled off/on (KTD12)
  * @property {string|null} forkVersion package version
  * @property {PathClass} pathClass
@@ -90,6 +93,8 @@ export function createRequestContext({ routingMode = 'baseline', forkVersion = n
     limitKind: null,
     count429ByKind: { quota_5h: 0, quota_7d: 0, throttle: 0, request_scoped: 0 },
     count429InflightAtPause: 0,
+    // No prototype: keys are account names, which the operator chooses.
+    count429ByAccount: Object.create(null),
     routingMode: routingMode === 'affinity' ? 'affinity' : 'baseline',
     forkVersion,
     pathClass: classifyPath(path),
@@ -162,7 +167,17 @@ export function note429(rc, kind, { inflightAtPause = false } = {}) {
   if (!rc) return;
   rc.limitKind = kind;
   rc.count429ByKind[kind] = (rc.count429ByKind[kind] || 0) + 1;
+  // Only a throttle or quota 429 can hit a request sent before a hold began
+  // (the Success Criteria's not-gated case); a headerless 429 is not gated on
+  // its own, so counting it here too would count it twice.
+  if (kind === 'request_scoped') inflightAtPause = false;
   if (inflightAtPause) rc.count429InflightAtPause += 1;
+  // The attempt's account: noteAttempt runs before each send.
+  const who = rc.account ?? '(none)';
+  const entry = rc.count429ByAccount[who]
+    || (rc.count429ByAccount[who] = { quota_5h: 0, quota_7d: 0, throttle: 0, request_scoped: 0, inflightAtPause: 0 });
+  entry[kind] = (entry[kind] || 0) + 1;
+  if (inflightAtPause) entry.inflightAtPause += 1;
 }
 
 /**
@@ -255,6 +270,13 @@ export function buildRecord(rc, now = Date.now()) {
       request_scoped: rc.count429ByKind.request_scoped || 0,
     },
     count429InflightAtPause: rc.count429InflightAtPause,
+    count429ByAccount: Object.fromEntries(Object.entries(rc.count429ByAccount || {}).map(([who, c]) => [who, {
+      quota_5h: c.quota_5h || 0,
+      quota_7d: c.quota_7d || 0,
+      throttle: c.throttle || 0,
+      request_scoped: c.request_scoped || 0,
+      inflightAtPause: c.inflightAtPause || 0,
+    }])),
     error: status != null && status >= 400
       ? { type: rc.error?.type ?? null, code: rc.error?.code ?? null, requestId: rc.error?.requestId ?? null }
       : null,
