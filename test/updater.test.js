@@ -207,6 +207,27 @@ test('autoUpdate still installs a well-formed newer version for a global install
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+// Fork: a build with a pre-release suffix is the affinity fork. compareVersions
+// ignores the suffix, so upstream 1.1.22 reads as newer; installing it would
+// silently replace the fork with plain upstream.
+test('autoUpdate never installs over a fork build with a pre-release suffix', async () => {
+  const root = nonGitRoot();
+  const logs = [];
+  let installed = 0;
+  try {
+    const res = await autoUpdate({
+      root, uid: 1000, log: (m) => logs.push(m),
+      check: async () => ({ current: '1.1.21-affinity.0', latest: '1.1.22', updateAvailable: true }),
+      kind: async () => 'global',
+      install: async () => { installed++; return true; },
+    });
+    assert.equal(res.skipped, 'fork-build');
+    assert.equal(installed, 0);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /fork build/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 // `sudo teamclaude server` would otherwise run `npm install -g` as root every
 // day, off a version string fetched from the network.
 test('autoUpdate never runs as root, and says so once', async () => {

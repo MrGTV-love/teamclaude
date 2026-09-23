@@ -2,3 +2,8 @@ node_modules
 config.json
 *.log
 package-lock.json
+# Fork: live state, token backups, trial configs and request logs never enter git.
+*.state.json
+*.jsonl
+backups/
+trial/

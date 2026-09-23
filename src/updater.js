@@ -291,6 +291,13 @@ export async function autoUpdate({
     log(`[TeamClaude] Ignoring registry "latest" that is not a release version: ${JSON.stringify(String(info.latest)).slice(0, 80)}`);
     return { ...info, skipped: 'bad-version' };
   }
+  // Fork: a pre-release suffix (e.g. 1.1.21-affinity.0) marks the affinity
+  // fork. compareVersions ignores the suffix, so installing the registry
+  // release would silently replace the fork with plain upstream. Notify only.
+  if (!isReleaseVersion(info.current)) {
+    log(`[TeamClaude] Upstream ${info.latest} is out; ${info.current} is a fork build and is not auto-updated.`);
+    return { ...info, skipped: 'fork-build' };
+  }
 
   if (await kind({ root }) !== 'global') {
     log(`[TeamClaude] Update available: ${info.current} → ${info.latest}. Run: teamclaude update`);
