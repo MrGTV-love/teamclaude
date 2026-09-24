@@ -10,6 +10,7 @@ import { ROLLOVER_MIN_JUMP_MS, remapHeld, findHeld, dropHeld, newObservation } f
 import { decideBand, pressureOf, pressureRank, assertNever } from './band-decision.js';
 import { BurnRateLearner, ConcurrencyLearner, scoreCandidate } from './adaptive-distribution.js';
 import { safeLine } from './safe-text.js';
+import { StreamGate } from './stream-gate.js';
 /** @typedef {import('./session-tracker.js').Observation} Observation */
 
 // Re-exported for callers that import these model helpers from here.
@@ -469,6 +470,75 @@ export class AccountManager {
     // Fork KTD10: don't bench on the shared weekly bucket while upstream still
     // serves the account (see _weeklyAllowedExempt). Default on.
     this.weeklyAllowedExemption = resolveWeeklyAllowedExemption({ affinity });
+    // Fork U5 (R5, KTD5): one stream gate per account, made on first use by a
+    // request with affinity on. Keyed by the account object, which survives a
+    // removeAccount re-index; nothing here exists with affinity off.
+    /** @type {WeakMap<object, StreamGate>} */
+    this._streamGates = new WeakMap();
+  }
+
+  /**
+   * The account's stream gate (U5), made on first use, at `cap`. The cap is
+   * applied on every call so a config reload takes effect on the next request.
+   * @param {any} account
+   * @param {number} cap
+   * @returns {StreamGate}
+   */
+  streamGate(account, cap) {
+    let gate = this._streamGates.get(account);
+    if (!gate) {
+      gate = new StreamGate(cap);
+      this._streamGates.set(account, gate);
+    } else if (gate.cap !== cap) {
+      gate.setCap(cap);
+    }
+    return gate;
+  }
+
+  /** Read-only: the account's stream-gate counts, or null when no request with
+   * affinity on has used it.
+   * @param {number} index */
+  streamStatus(index) {
+    const account = this.accounts[index];
+    const gate = account ? this._streamGates.get(account) : null;
+    return gate ? gate.status() : null;
+  }
+
+  /** Refuse every request waiting for a stream slot on `account`, so it is
+   * re-routed now rather than timing out on an account that cannot serve it:
+   * disabled, removed, token refresh failed, credential rejected, or denied
+   * entitlement (U5).
+   * @param {any} account */
+  _releaseStreamWaiters(account) {
+    if (account) this._streamGates.get(account)?.drain();
+  }
+
+  /**
+   * Where a request that timed out in an account's stream queue goes (U5, R6):
+   * of the accounts pickAlternate would accept for it, the one with the most
+   * free stream slots, not inside a 429 pause. Ties keep pickAlternate's own
+   * order. Like pickAlternate it moves nothing — no cursor, no pin (KTD6).
+   * Returns null when no other account could take the request at all.
+   * @param {Set<number>} exclude
+   * @param {string|null} model
+   * @param {string|null} advisorModel
+   * @param {string} provider
+   * @param {number} cap
+   */
+  pickStreamDetour(exclude, model, advisorModel, provider, cap) {
+    const skip = new Set(exclude);
+    let best = null;
+    let bestRoom = -Infinity;
+    for (let i = 0; i < this.accounts.length; i++) {
+      const alt = this.pickAlternate(skip, model, advisorModel, provider);
+      if (!alt) break;
+      skip.add(alt.index);
+      if (this.isPaused(alt.index)) continue;
+      const s = this._streamGates.get(alt)?.status();
+      const room = s ? cap - s.active - s.queued : cap;
+      if (room > bestRoom) { best = alt; bestRoom = room; }
+    }
+    return best;
   }
 
   /** Hot-apply the weekly exemption from a reloaded `affinity` config object.
@@ -674,10 +744,20 @@ export class AccountManager {
    * (always eventually — the pause ends and the ramp cap grows), or false if
    * `isAborted()` reports the client went away while waiting. Pair every `true`
    * with a `release(index)`.
+   *
+   * `deadlineAt` (fork U5, KTD8): the request's one deadline. When given, the
+   * wait stops there and admit() returns null with no slot taken, however far
+   * another request has since extended the pause. Omitted, the wait is
+   * upstream's unbounded one.
+   * @param {number} index
+   * @param {() => boolean} [isAborted]
+   * @param {number} [deadlineAt]
+   * @returns {Promise<boolean|null>}
    */
-  async admit(index, isAborted) {
+  async admit(index, isAborted, deadlineAt) {
     const account = this.accounts[index];
     if (!account) return true;
+    const bounded = Number.isFinite(deadlineAt);
     while (true) {
       if (isAborted?.()) return false;
       const now = Date.now();
@@ -685,11 +765,14 @@ export class AccountManager {
       // passes instead of flooding it (which would deepen the 429). Not a
       // rotation trigger — the account stays selectable the whole time.
       if (account.pausedUntil && now < account.pausedUntil) {
-        await new Promise(r => setTimeout(r, Math.min(account.pausedUntil - now, this.ramp.pollMs * 4)));
+        if (bounded && now >= deadlineAt) return null;
+        const sleep = Math.min(account.pausedUntil - now, this.ramp.pollMs * 4);
+        await new Promise(r => setTimeout(r, bounded ? Math.max(1, Math.min(sleep, deadlineAt - now)) : sleep));
         continue;
       }
       const cap = this.ramp.enabled ? this._rampCap(account, now) : Infinity;
       if (account.inFlight < cap) { account.inFlight++; return true; }
+      if (bounded && now >= deadlineAt) return null;
       await new Promise(r => setTimeout(r, this.ramp.pollMs));
     }
   }
@@ -786,6 +869,7 @@ export class AccountManager {
     if (!Number.isFinite(duration) || duration <= 0) return null;
     const until = Date.now() + duration * 1000;
     account.entitlementDeniedUntil = Math.max(account.entitlementDeniedUntil || 0, until);
+    this._releaseStreamWaiters(account);
     return account.entitlementDeniedUntil;
   }
 
@@ -3685,6 +3769,7 @@ export class AccountManager {
     const account = this.accounts[accountIndex];
     if (!account) return;
     account.disabled = disabled;
+    if (disabled) this._releaseStreamWaiters(account);
     if (!disabled && account.status === 'error') {
       account.status = 'active';
       account.rateLimitedUntil = null;
@@ -3925,6 +4010,7 @@ export class AccountManager {
     if (account._deadRefreshToken && account._deadRefreshToken === account.refreshToken) {
       if (account.status !== 'error') {
         account.status = 'error';
+        this._releaseStreamWaiters(account);
         console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" still holds a rejected refresh token — run: teamclaude login`);
       }
       return;
@@ -3999,6 +4085,7 @@ export class AccountManager {
             return;
           }
           account.status = 'error';
+          this._releaseStreamWaiters(account);
           console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" needs re-login (refresh token rejected) — run: teamclaude login`);
         }
       } finally {
@@ -4029,6 +4116,7 @@ export class AccountManager {
     const account = this.accounts[accountIndex];
     if (!account || account.status === 'error') return;
     account.status = 'error';
+    this._releaseStreamWaiters(account);
     const remedy = account.type === 'oauth' ? 'run: teamclaude login' : 'check the key in the config';
     console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}" taken out of rotation: ${why} — ${remedy}`);
   }
@@ -4069,6 +4157,7 @@ export class AccountManager {
   removeAccount(index) {
     if (index < 0 || index >= this.accounts.length) return;
     const before = this.accounts[this.currentIndex] ?? null;
+    this._releaseStreamWaiters(this.accounts[index]);
     this.accounts.splice(index, 1);
     this.accounts.forEach((a, i) => a.index = i);
     if (this.currentIndex >= this.accounts.length) {

@@ -25,6 +25,9 @@ import { dirname } from 'node:path';
 /** The kinds of limit a 429 can name (R12; the plan's 429 decision table). */
 export const LIMIT_KINDS = Object.freeze(['quota_5h', 'quota_7d', 'throttle', 'request_scoped']);
 
+/** at429 keeps this many entries; the counts above still see every 429. */
+const AT429_MAX = 16;
+
 /** @typedef {'quota_5h'|'quota_7d'|'throttle'|'request_scoped'} LimitKind */
 /** @typedef {'messages'|'count_tokens'|'other'} PathClass */
 
@@ -53,6 +56,9 @@ export const LIMIT_KINDS = Object.freeze(['quota_5h', 'quota_7d', 'throttle', 'r
  * @property {Record<string, Record<LimitKind|'inflightAtPause', number>>} count429ByAccount
  *   the same 429s, charged to the account that returned each one (the Success
  *   Criteria are per account, and a hop's 429 is not the serving account's)
+ * @property {{account: string|null, kind: LimitKind, streams: number|null, remaining: Record<string, number>}[]} at429
+ *   per 429 met (first AT429_MAX): the attempt's account, its stream count,
+ *   and the numeric anthropic-ratelimit-*-remaining values (KTD11)
  * @property {'baseline'|'affinity'} routingMode affinity.enabled off/on (KTD12)
  * @property {string|null} forkVersion package version
  * @property {PathClass} pathClass
@@ -95,6 +101,7 @@ export function createRequestContext({ routingMode = 'baseline', forkVersion = n
     count429InflightAtPause: 0,
     // No prototype: keys are account names, which the operator chooses.
     count429ByAccount: Object.create(null),
+    at429: [],
     routingMode: routingMode === 'affinity' ? 'affinity' : 'baseline',
     forkVersion,
     pathClass: classifyPath(path),
@@ -161,10 +168,23 @@ export function classify429Kind(rateLimitHeaders, { retryAfterPresent = false, s
  * Count one 429 met by this request.
  * @param {RequestContext} rc
  * @param {LimitKind} kind
- * @param {{inflightAtPause?: boolean}} [opts]
+ * @param {{inflightAtPause?: boolean, streams?: number|null, headers?: Record<string, string>}} [opts]
+ *   `streams`, `headers`: KTD11 logs the account's stream count and every
+ *   anthropic-ratelimit-*-remaining value on each 429, to tell a concurrency
+ *   limit from a tokens-per-minute one when tuning the stream cap.
  */
-export function note429(rc, kind, { inflightAtPause = false } = {}) {
+export function note429(rc, kind, { inflightAtPause = false, streams = null, headers = {} } = {}) {
   if (!rc) return;
+  if (rc.at429.length < AT429_MAX) {
+    /** @type {Record<string, number>} */
+    const remaining = {};
+    for (const [k, v] of Object.entries(headers || {})) {
+      const m = /^anthropic-ratelimit-([a-z0-9-]{1,40})-remaining$/.exec(k);
+      const n = Number(v);
+      if (m && v !== '' && Number.isFinite(n)) remaining[m[1]] = n;
+    }
+    rc.at429.push({ account: rc.account, kind, streams: Number.isFinite(streams) ? streams : null, remaining });
+  }
   rc.limitKind = kind;
   rc.count429ByKind[kind] = (rc.count429ByKind[kind] || 0) + 1;
   // Only a throttle or quota 429 can hit a request sent before a hold began
@@ -277,6 +297,7 @@ export function buildRecord(rc, now = Date.now()) {
       request_scoped: c.request_scoped || 0,
       inflightAtPause: c.inflightAtPause || 0,
     }])),
+    at429: (rc.at429 || []).map(e => ({ account: e.account, kind: e.kind, streams: e.streams, remaining: { ...e.remaining } })),
     error: status != null && status >= 400
       ? { type: rc.error?.type ?? null, code: rc.error?.code ?? null, requestId: rc.error?.requestId ?? null }
       : null,

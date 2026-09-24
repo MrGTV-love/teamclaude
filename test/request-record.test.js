@@ -269,3 +269,32 @@ test('a headerless 429 is never counted as in flight at a hold (only throttle an
   assert.equal(rec.count429InflightAtPause, 1);
   assert.equal(rec.count429ByAccount.x.inflightAtPause, 1);
 });
+
+test('at429 logs the account stream count and the *-remaining headers on every 429 (KTD11)', () => {
+  const rc = createRequestContext({ path: '/v1/messages' });
+  noteAttempt(rc, { index: 0, name: 'x' }, 0);
+  note429(rc, 'throttle', {
+    streams: 3,
+    headers: {
+      'anthropic-ratelimit-tokens-remaining': '0',
+      'anthropic-ratelimit-input-tokens-remaining': '1200',
+      'anthropic-ratelimit-unified-status': 'allowed',
+      'anthropic-ratelimit-requests-remaining': 'not-a-number',
+    },
+  });
+  noteAttempt(rc, { index: 1, name: 'y' }, 1);
+  note429(rc, 'request_scoped', { streams: null, headers: {} });
+  const rec = buildRecord(rc);
+  assert.deepEqual(rec.at429, [
+    { account: 'x', kind: 'throttle', streams: 3, remaining: { tokens: 0, 'input-tokens': 1200 } },
+    { account: 'y', kind: 'request_scoped', streams: null, remaining: {} },
+  ]);
+});
+
+test('at429 keeps at most 16 entries so one request cannot grow its record without bound', () => {
+  const rc = createRequestContext({ path: '/v1/messages' });
+  noteAttempt(rc, { index: 0, name: 'x' }, 0);
+  for (let i = 0; i < 40; i++) note429(rc, 'throttle', { streams: 1, headers: {} });
+  assert.equal(buildRecord(rc).at429.length, 16);
+  assert.equal(buildRecord(rc).count429ByKind.throttle, 40, 'the counts still see every 429');
+});

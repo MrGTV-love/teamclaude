@@ -34,6 +34,7 @@ import {
   BackoffLadder, DEFAULT_REQUEST_BUDGET_MS, LADDER_STEPS_MS, THROTTLE_PAUSE_MAX_SECONDS,
   classify429, decideThrottle, parseRetryAfterSeconds, throttlePauseMs, throttleWaitMs,
 } from './rate-limit-policy.js';
+import { DEFAULT_STREAM_CAP, DEFAULT_QUEUE_WAIT_MS } from './stream-gate.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
 
@@ -1939,6 +1940,22 @@ export function resolveBackoffTimeScale(config) {
   return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 1;
 }
 
+// Concurrent streams per account (U5, R5, KTD11). A whole positive number; a
+// quoted one counts, and anything else is the default of 3.
+export function resolveStreamCap(config) {
+  const raw = config?.affinity?.streamCap;
+  const n = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw;
+  return Number.isSafeInteger(n) && n > 0 ? n : DEFAULT_STREAM_CAP;
+}
+
+// How long a request waits for a stream slot on its own account before it
+// detours (U5, R6, KTD11), always within what is left of the request budget.
+export function resolveQueueWaitMs(config) {
+  const raw = config?.affinity?.queueWaitMs;
+  const ms = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw;
+  return Number.isFinite(ms) && ms > 0 ? ms : DEFAULT_QUEUE_WAIT_MS;
+}
+
 // The ladder is per account and shared by every listener serving the same
 // AccountManager (the base server and the MITM terminator), so it hangs off the
 // manager rather than off one listener.
@@ -1966,14 +1983,17 @@ function ladderFor(accountManager, timeScale) {
  * @param {object} accountManager
  * @param {any} config
  * @param {number} [now]
- * @returns {{deadlineAt?: number, affinity?: {ladder: BackoffLadder, timeScale: number}}}
+ * @returns {{deadlineAt?: number, affinity?: {ladder: BackoffLadder, timeScale: number, streamCap: number, queueWaitMs: number}}}
  */
 export function affinityRequestState(accountManager, config, now = Date.now()) {
   if (!resolveAffinityEnabled(config)) return {};
   const timeScale = resolveBackoffTimeScale(config);
   return {
     deadlineAt: now + resolveRequestBudgetMs(config),
-    affinity: { ladder: ladderFor(accountManager, timeScale), timeScale },
+    affinity: {
+      ladder: ladderFor(accountManager, timeScale), timeScale,
+      streamCap: resolveStreamCap(config), queueWaitMs: resolveQueueWaitMs(config),
+    },
   };
 }
 
@@ -2457,6 +2477,97 @@ export function exhaustedMessage(candidates, model, retryAfter) {
 }
 
 /**
+ * Free the stream slot the current attempt holds, if any (U5, KTD5). The
+ * handle ignores a second release, so the attempt's own `finally` can release
+ * the same slot again on its way out without freeing anyone else's.
+ * @param {any} ctx
+ */
+function releaseStreamSlot(ctx) {
+  const slot = ctx.streamSlot;
+  ctx.streamSlot = null;
+  slot?.release();
+}
+
+/**
+ * The one way an attempt starts the next one (U5, KTD15): every retry, hop,
+ * detour and hold-then-retry goes through here, and it frees this attempt's
+ * slot before the next attempt starts. With a cap of 1, a same-account retry
+ * that found its own slot still held would queue behind itself.
+ *
+ * (As written today every site is a non-awaited `return`, so the attempt's
+ * `finally` also runs as soon as the next attempt first yields, which is
+ * before it reaches the gate. Releasing here does not lean on that ordering,
+ * and the waits that precede a retry release explicitly for the same reason.)
+ * Same arguments as forwardRequest.
+ */
+function forwardAgain(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, useSx) {
+  releaseStreamSlot(ctx);
+  return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, useSx);
+}
+
+/**
+ * Take a stream slot on `account` for this attempt (U5; R5, R6, KTD6, KTD8).
+ *
+ * The request first waits up to `affinity.queueWaitMs` on its own account.
+ * When that runs out it detours: one request, to the account with the most
+ * free slots, and the conversation's pin stays where it is. The detoured
+ * request queues on that account for the rest of the request budget and never
+ * bypasses its cap. With nowhere to detour it keeps waiting on its own account
+ * for the rest of the budget. A pinned request (/tc-acct, TC_ACCT) never
+ * leaves its account (U4): it waits there for the whole budget.
+ *
+ * Returns the slot, or what the caller must do instead:
+ *  - `aborted`: the client left while queued.
+ *  - `unavailable`: the account stopped being usable while the request waited
+ *    (disabled, removed, token lost, entitlement denied); re-route now.
+ *  - `detour`: go to `alt` for this one attempt.
+ *  - `exhausted`: the budget ran out with no slot anywhere (R9).
+ *
+ * @param {any} accountManager
+ * @param {any} account
+ * @param {any} ctx
+ * @returns {Promise<{kind: 'granted', slot: import('./stream-gate.js').StreamSlot}
+ *   | {kind: 'aborted'} | {kind: 'unavailable'} | {kind: 'exhausted'} | {kind: 'detour', alt: any}>}
+ */
+export async function acquireStreamSlot(accountManager, account, ctx) {
+  // An account that went unusable while this request was on its way here (a
+  // disable during the token refresh above, say) has already drained its
+  // queue; joining it now would only wait out the queue timeout.
+  // Not for a pin: an explicit caller pin targets exactly its account whatever
+  // its state, as it does with affinity off (the pin path skips these checks).
+  if (ctx.pinnedIndex == null
+      && (account.disabled || account.status === 'error' || accountManager._entitlementDenied?.(account))) {
+    return { kind: 'unavailable' };
+  }
+  const { streamCap, queueWaitMs } = ctx.affinity;
+  const gate = accountManager.streamGate(account, streamCap);
+  const pinned = ctx.pinnedIndex != null;
+  // A request gets one queue wait; once it has run out (detour or not), and
+  // always for a pin, a wait runs to the end of the budget.
+  let queuePhase = !pinned && !ctx.streamQueueSpent;
+  while (true) {
+    const budgetLeft = ctx.deadlineAt - Date.now();
+    const result = await gate.acquire({
+      signal: ctx.signal,
+      timeoutMs: queuePhase ? Math.min(queueWaitMs, budgetLeft) : budgetLeft,
+    });
+    if (ctx.record) ctx.record.queueWaitMs += result.waitedMs;
+    if (result.ok) return { kind: 'granted', slot: result.handle };
+    if (result.reason === 'aborted') return { kind: 'aborted' };
+    if (result.reason === 'unavailable') return { kind: 'unavailable' };
+    if (!queuePhase || ctx.deadlineAt - Date.now() <= 0) return { kind: 'exhausted' };
+    queuePhase = false;
+    ctx.streamQueueSpent = true;
+    const alt = accountManager.pickStreamDetour(
+      new Set([...ctx.tried, ...(ctx.rolledOff || []), account.index]),
+      ctx.model, ctx.advisorModel, ctx.provider, streamCap,
+    );
+    if (alt) return { kind: 'detour', alt };
+    // Nowhere else could take it: keep the cache and wait here instead.
+  }
+}
+
+/**
  * The fork's answer to a 429 that the quota switch did not take (U4; R7, R9,
  * KTD6, KTD8, KTD11). Called from forwardRequest with affinity on; every path
  * returns the request's outcome, so upstream's hop and inline wait never run.
@@ -2499,7 +2610,7 @@ async function affinityRateLimit429(a) {
     Math.min(retryAfterSeconds, THROTTLE_PAUSE_MAX_SECONDS) - Math.floor((Date.now() - arrivedAt) / 1000)));
   const retry = (/** @type {number} */ nextRetryCount) => {
     if (clientGone(res)) { ctx.abandoned = true; return undefined; }
-    return forwardRequest(req, res, body, accountManager, upstream, nextRetryCount, hooks, reqId, ctx, logDir, sx, route);
+    return forwardAgain(req, res, body, accountManager, upstream, nextRetryCount, hooks, reqId, ctx, logDir, sx, route);
   };
   const giveBack = (/** @type {string} */ message) => {
     ctx.status = 429;
@@ -2604,6 +2715,8 @@ async function affinityRateLimit429(a) {
   // Nowhere to go and no budget for the wait: hold to the deadline (R9), then
   // the client gets the 429.
   console.log(`[TeamClaude] Rate-limit 429 on "${account.name}" — no account free; holding ${Math.ceil(Math.max(0, remainingMs) / 1000)}s to the request deadline`);
+  // The hold is a wait, so it holds no stream slot (KTD5).
+  releaseStreamSlot(ctx);
   if (remainingMs > 0) await waitForRetry(remainingMs, ctx.signal);
   if (clientGone(res)) { ctx.abandoned = true; return; }
   const secs = clientRetryAfter();
@@ -2758,25 +2871,36 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // recovers or the budget (holdSeconds) runs out. Claude Code waits for
     // the first response byte, so this is transparent to the client as long
     // as API_TIMEOUT_MS on the Claude Code side is large enough.
-    if (ctx.holdBudgetMs > 0) {
+    // With affinity on (U5, KTD8) the hold draws on the request's one deadline,
+    // capped by holdSeconds when that is set, and is the only wait here: the
+    // inline wait below would run past the deadline. Off, upstream's
+    // holdSeconds budget alone, as before.
+    const affinityHold = ctx.deadlineAt != null;
+    // Read once, before this loop first spends from it: whether holdSeconds
+    // was set at all, as against spent down to 0.
+    if (affinityHold) ctx.holdSecondsSet ??= ctx.holdBudgetMs > 0;
+    const holdLeftMs = affinityHold
+      ? Math.min(Math.max(0, ctx.deadlineAt - Date.now()), ctx.holdSecondsSet ? Math.max(0, ctx.holdBudgetMs) : Infinity)
+      : ctx.holdBudgetMs;
+    if (holdLeftMs > 0) {
       // Cap the per-poll sleep to 60s so a newly-available account (e.g. one
       // manually enabled or whose quota reset early) is picked up within a
       // minute instead of sleeping the full retryAfter (often 3600s).
-      const waitMs = Math.min(retryAfter * 1000, ctx.holdBudgetMs, 60_000);
+      const waitMs = Math.min(retryAfter * 1000, holdLeftMs, 60_000);
       ctx.holdBudgetMs -= waitMs;
-      console.log(`[TeamClaude] All accounts exhausted — holding connection, retry in ${Math.ceil(waitMs / 1000)}s (${Math.ceil(ctx.holdBudgetMs / 1000)}s budget left)`);
+      console.log(`[TeamClaude] All accounts exhausted — holding connection, retry in ${Math.ceil(waitMs / 1000)}s (${Math.ceil((holdLeftMs - waitMs) / 1000)}s budget left)`);
       await waitForRetry(waitMs, ctx.signal);
       if (clientGone(res)) { ctx.abandoned = true; return; }
-      return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
+      return forwardAgain(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
     }
 
     const exhaustedRetries = ctx.exhaustedRetries || 0;
-    if (exhaustedRetries < 1 && retryAfter <= INLINE_RETRY_AFTER_MAX_SECONDS) {
+    if (!affinityHold && exhaustedRetries < 1 && retryAfter <= INLINE_RETRY_AFTER_MAX_SECONDS) {
       ctx.exhaustedRetries = exhaustedRetries + 1;
       console.log(`[TeamClaude] All accounts exhausted — waiting ${retryAfter}s before retry`);
       await waitForRetry(retryAfter * 1000, ctx.signal);
       if (clientGone(res)) { ctx.abandoned = true; return; }
-      return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
+      return forwardAgain(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
     }
     res.writeHead(429, {
       'Content-Type': 'application/json',
@@ -2800,14 +2924,19 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // Pin this conversation to the serving account for the model's weekly bucket
   // (for affinity) and keep it "active" in the running-sessions readout. Passive
   // when distribution is off.
-  accountManager.recordSession(ctx.pinKey, account.index, ctx.model);
+  // Not on the account a stream-queue detour sent this request to (U5, KTD6):
+  // the detour is this one request's, and the conversation stays pinned where
+  // it was. (U11 owns the pin writes as a whole.)
+  if (ctx.streamDetourIndex == null || ctx.streamDetourIndex !== account.index) {
+    accountManager.recordSession(ctx.pinKey, account.index, ctx.model);
+  }
   hooks.onRequestRouted?.(reqId, { account: account.name });
 
   // Refresh OAuth token if needed
   await accountManager.ensureTokenFresh(account.index);
   if (account.status === 'error' && retryCount < maxRetries) {
     ctx.tried.add(account.index);
-    return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+    return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
   }
 
   // Build upstream request headers
@@ -2907,7 +3036,62 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     if (sendBody.length > 0) l.body('REQUEST BODY', sendBody, req.headers['content-type']);
   };
 
+  // This attempt's stream slot (U5), held from here until the stream ends. The
+  // `finally` below releases it on every way out of the attempt; a retry frees
+  // it sooner, through forwardAgain, before the next attempt starts (KTD15).
+  /** @type {import('./stream-gate.js').StreamSlot|null} */
+  let slot = null;
   try {
+    // The stream cap (U5; R5, R6, KTD15), with affinity on. Taken after the
+    // early return above and BEFORE admit(): a request queued here holds no
+    // upstream inFlight, so the storm ramp never sees load from a waiter.
+    // Count-tokens requests are not streams and skip it; selection has already
+    // put them on the conversation's account.
+    if (ctx.affinity && classifyPath(classificationPath(req.url || '')) !== 'count_tokens') {
+      const got = await acquireStreamSlot(accountManager, account, ctx);
+      if (got.kind === 'aborted') { ctx.abandoned = true; return; }
+      if (got.kind === 'unavailable') {
+        // The account went away under the queue. Selection skips it now; a pin
+        // gets its own "pinned account unavailable" answer.
+        console.log(`[TeamClaude] "${account.name}" became unavailable while this request waited for a stream slot — re-routing it`);
+        // A pin never moves: exclude the pinned index itself, so the next
+        // attempt answers "pinned account unavailable" even when a removal has
+        // renumbered another account into that index. Otherwise a removed
+        // account's old index now names its neighbour; selection cannot pick
+        // the removed one anyway, so exclude only a live account.
+        // A pin whose account is still at its index (disabled or failing, not
+        // removed) is not excluded: it re-enters the queue there, as a pin
+        // targets its account whatever its state.
+        if (ctx.pinnedIndex != null) {
+          if (accountManager.accounts[ctx.pinnedIndex] !== account) ctx.tried.add(ctx.pinnedIndex);
+        } else if (accountManager.accounts[account.index] === account) ctx.tried.add(account.index);
+        return forwardAgain(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
+      }
+      if (got.kind === 'detour') {
+        // One request, per-request (KTD6): ctx.hopTo takes it there without
+        // moving the fleet cursor, and streamDetourIndex keeps the attempt from
+        // writing the conversation's pin.
+        console.log(`[TeamClaude] "${account.name}" is at its stream cap past the queue wait — detouring this request to "${got.alt.name}"`);
+        ctx.hopTo = got.alt.index;
+        ctx.streamDetourIndex = got.alt.index;
+        return forwardAgain(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
+      }
+      if (got.kind === 'exhausted') {
+        // R9: no slot on any account this request could use before its
+        // deadline. Said plainly, with no invented retry-after (KTD8).
+        ctx.status = 429;
+        ctx.account = ctx.pinnedIndex != null ? '(pinned account at stream cap)' : '(all at stream cap)';
+        if (!res.headersSent && !clientGone(res)) {
+          res.writeHead(429, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: ctx.pinnedIndex != null
+            ? `Pinned account "${account.name}" is at its stream cap (${ctx.affinity.streamCap}) and no slot freed within the request budget.`
+            : `Every account this request could use is at its stream cap (${ctx.affinity.streamCap}) and no slot freed within the request budget.` } }));
+        }
+        return;
+      }
+      slot = got.slot;
+      ctx.streamSlot = slot;
+    }
     // Storm control: pace requests onto a freshly-switched account so a failover
     // burst doesn't slam it all at once and cascade (issue #84). The slot is held
     // only until the response headers arrive — long enough to stagger the burst,
@@ -2917,9 +3101,30 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // clientGone — so this is a pure abandonment exit. It fires while an account
     // is paused or ramping, which is exactly when clients give up, so leaving it
     // unmarked clustered false positives where the signal is read hardest.
+    // With affinity on the wait also stops at the request deadline (U5, KTD8):
+    // admit() then returns null, even when another request has extended the
+    // pause since this one decided to wait on it.
     const admitStartedAt = Date.now();
-    const admitted = await accountManager.admit(account.index, () => clientGone(res));
+    const admitted = await accountManager.admit(account.index, () => clientGone(res), ctx.deadlineAt);
     if (ctx.record) ctx.record.queueWaitMs += Date.now() - admitStartedAt;
+    if (admitted === null) {
+      const pausedUntil = accountManager.accounts[account.index]?.pausedUntil;
+      const secs = pausedUntil ? Math.ceil((pausedUntil - Date.now()) / 1000) : 0;
+      // admit() also gives up at the deadline from the storm ramp, with no pause.
+      const why = secs > 0 ? 'the account is paused past this request\'s wait budget'
+        : 'the account is still ramping back up past this request\'s wait budget';
+      console.log(`[TeamClaude] "${account.name}": ${why} — returning 429`);
+      ctx.status = 429;
+      if (!res.headersSent && !clientGone(res)) {
+        /** @type {Record<string, string>} */
+        const headers = { 'Content-Type': 'application/json' };
+        // The pause is a real hold, so it may be told; clamped as upstream's relay is.
+        if (secs > 0) headers['retry-after'] = String(Math.min(secs, THROTTLE_PAUSE_MAX_SECONDS));
+        res.writeHead(429, headers);
+        res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: `Rate limited: ${why}.` } }));
+      }
+      return;
+    }
     if (!admitted) { ctx.abandoned = true; return; }
     // This request may have selected the account before another in-flight request
     // observed an entitlement denial. Re-check after admission, when the queued
@@ -2928,7 +3133,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     if (ctx.pinnedIndex == null && retryCount < maxRetries && accountManager.isEntitlementDenied(account.index)) {
       accountManager.release(account.index, { successful: false });
       ctx.tried.add(account.index);
-      return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
     let upstreamRes;
     let admittedLoad = 0;
@@ -3060,7 +3265,13 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         note429(ctx.record, policy
           ? policy.limitKind
           : classify429Kind(rl, { retryAfterPresent: retryAfterHeader != null, spentCodexWindows }),
-        { inflightAtPause });
+        {
+          inflightAtPause,
+          // The stream-gate count exists only with affinity on; upstream's
+          // inFlight ends at headers, so it would undercount and is not used.
+          streams: accountManager.streamStatus?.(account.index)?.active ?? null,
+          headers: rl,
+        });
         // A quota switch and a headerless hop take no ladder step (U4).
         // Never lowers a step an earlier throttle on this request reached.
         if (policy && policy.kind !== 'throttle') ctx.record.backoffStep ??= 0;
@@ -3091,7 +3302,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         }
         ctx.tried.add(account.index);
         if (clientGone(res)) { ctx.abandoned = true; return; }
-        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+        return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
       }
 
       // The fork's 429 policy (U4; R7, R9, KTD8, KTD11). It replaces upstream's
@@ -3176,7 +3387,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
           ctx.tried.add(account.index);
           console.log(`[TeamClaude] Rate-limit 429 on "${account.name}" — failing over once to idle account "${alt.name}"`);
           if (clientGone(res)) { ctx.abandoned = true; return; }
-          return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+          return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
         }
       } else if (ctx.rateLimitHopped && requestScoped) {
         // Second headerless 429, on a different account: it followed the
@@ -3217,10 +3428,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
           ctx.requestScopedRetried = true;
           console.log(`[TeamClaude] 429 followed the request onto "${account.name}" with no rate-limit headers — retrying it once on the same account in ${retryDelayMs}ms`
             + (refusal ? ` (${safeLine(refusal)})` : ''));
+          releaseStreamSlot(ctx);   // no slot held across a wait (KTD5)
           await waitForRetry(retryDelayMs, ctx.signal);
           if (clientGone(res)) { ctx.abandoned = true; return; }
           ctx.hopTo = account.index;
-          return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+          return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
         }
         console.log(`[TeamClaude] 429 followed the request onto "${account.name}" with no rate-limit headers — it is about the request, not the accounts; returning it to the client`
           + (refusal ? ` (${safeLine(refusal)})` : ''));
@@ -3238,7 +3450,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       if (switchingToSx && retryCount < maxRetries) {
         console.log(`[TeamClaude] 429 on "${account.name}" — retrying via sx.org (fresh egress IP)`);
         if (clientGone(res)) { ctx.abandoned = true; return; }
-        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, nextUseSx);
+        return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, nextUseSx);
       }
 
       // A request-scoped 429 goes back to the client now. The hop above (and
@@ -3255,9 +3467,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         if (retryDelayMs > 0 && !ctx.rateLimitHopped && !ctx.requestScopedRetried && retryCount < maxRetries) {
           ctx.requestScopedRetried = true;
           console.log(`[TeamClaude] 429 with no rate-limit headers on "${account.name}" — retrying once in ${retryDelayMs}ms${refusal ? ` (${safeLine(refusal)})` : ''}`);
+          releaseStreamSlot(ctx);   // no slot held across a wait (KTD5)
           await waitForRetry(retryDelayMs, ctx.signal);
           if (clientGone(res)) { ctx.abandoned = true; return; }
-          return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, nextUseSx);
+          return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, nextUseSx);
         }
         ctx.status = 429;
         if (!res.headersSent && !clientGone(res)) {
@@ -3274,9 +3487,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       // rate-limited account can't loop forever tying up the connection.
       if (retryAfter <= RATE_LIMIT_ABSORB_MAX_SECONDS && retryCount < maxRetries) {
         console.log(`[TeamClaude] Rate-limit 429 on "${account.name}" — waiting ${retryAfter}s, retrying same account (no switch)`);
+        releaseStreamSlot(ctx);   // no slot held across a wait (KTD5)
         await waitForRetry(retryAfter * 1000, ctx.signal);
         if (clientGone(res)) { ctx.abandoned = true; return; }
-        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, nextUseSx);
+        return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, nextUseSx);
       }
 
       // Longer retry-after (or retries exhausted): don't hold the connection and
@@ -3327,7 +3541,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         ctx.tried.add(account.index);
         console.log(`[TeamClaude] Upstream ${upstreamRes.status} on "${account.name}" — failing over once to "${alt.name}"`);
         if (clientGone(res)) { ctx.abandoned = true; return; }
-        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+        return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
       }
     }
 
@@ -3357,7 +3571,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         ? `; OAuth entitlement cooldown until ${new Date(deniedUntil).toISOString()}`
         : '';
       console.error(`[TeamClaude] 403 on "${account.name}"; upstream refused the account credential${cooldown}`);
-      return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
 
     if (upstreamRes.status === 401 && account.type === 'oauth' && account.refreshToken
@@ -3365,9 +3579,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       ctx.reauthed.add(account.index);
       await upstreamRes.body?.cancel();
       console.log(`[TeamClaude] 401 on "${account.name}" — token rejected; forcing refresh and retrying`);
+      releaseStreamSlot(ctx);   // no slot held across the re-auth (KTD5)
       await accountManager.ensureTokenFresh(account.index, true);
       if (clientGone(res)) { ctx.abandoned = true; return; }
-      return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
 
     // A 401 the branch above did not take, or one that came BACK after it. The
@@ -3395,7 +3610,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       ctx.tried.add(account.index);
       console.error(`[TeamClaude] 401 on "${safeLine(account.name, 64)}"; failing over to another account`);
       if (clientGone(res)) { ctx.abandoned = true; return; }
-      return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
 
     // Log the request head (once) followed by the response headers, streaming
@@ -3557,7 +3772,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // it for the rest of THIS request only and fail over to another account.
     if (retryCount < maxRetries && !res.headersSent) {
       ctx.tried.add(account.index);
-      return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
     ctx.status = 502;
 
@@ -3579,6 +3794,13 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       ctx.proxyClosed = true;
       res.destroy();
     }
+  } finally {
+    // Every way out of this attempt: the stream ended, the client closed, the
+    // upstream failed, the answer was an error. A retry already freed it (the
+    // handle ignores the second release), and only this attempt's own slot is
+    // touched, never one a later attempt took (KTD5).
+    slot?.release();
+    if (ctx.streamSlot === slot) ctx.streamSlot = null;
   }
 }
 
