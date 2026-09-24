@@ -4,7 +4,7 @@ import { refreshCodexToken } from './codex-auth.js';
 import { parseCodexQuota, parseCodexPlanType } from './codex-quota.js';
 import { sameIdentity } from './identity.js';
 import { weeklyBucketForModel, modelGlobMatches, modelFamily, gatingUtilization, resolveMaxUsage, resolveSwitchThreshold, sanitizeSwitchThreshold, WEEKLY_BUCKET_KEYS } from './model.js';
-import { SessionTracker } from './session-tracker.js';
+import { MAX_SESSIONS, SessionTracker } from './session-tracker.js';
 import { buildQuotaSummary, quotaTier } from './quota-summary.js';
 import { ROLLOVER_MIN_JUMP_MS, remapHeld, findHeld, dropHeld, newObservation } from './rollover.js';
 import { decideBand, pressureOf, pressureRank, assertNever } from './band-decision.js';
@@ -89,6 +89,10 @@ function resetTimestamp(value) {
 // Fallback when a per-bucket threshold table names neither the bucket nor a
 // `default` — the same value the single-number form has always used.
 export const DEFAULT_SWITCH_THRESHOLD = 0.98;
+
+// Fork U7 (KTD9): a conversation pin idle longer than this is neither saved to
+// nor restored from the state file — the prompt cache it protected is gone.
+export const PIN_PERSIST_IDLE_MS = 60 * 60 * 1000;
 
 // Quota fields that survive a restart: utilization levels and their reset
 // windows, learned passively from upstream responses. Transient/derived state
@@ -4736,6 +4740,85 @@ export class AccountManager {
       // We already know this account's weekly window, so it isn't "probing".
       if (account.quota.unified7dReset != null) account.probing = false;
     }
+  }
+
+  /**
+   * Fork U7 (R14, KTD9): the live conversation pins, for the state file, as
+   * `{key, bucket, accountUuid, lastSeen}` rows. The account is named by UUID,
+   * not index, so a reordered config still finds it; an account with no UUID
+   * (an API key, a Codex login) has nothing that survives a restart and is
+   * skipped. A pin idle past PIN_PERSIST_IDLE_MS is not written. The keys are
+   * raw session ids, which is why the state file stays 0600. Null with
+   * affinity off, so the file then carries no pin table at all.
+   *
+   * @param {number} [now]
+   * @returns {Array<{key: string, bucket: string, accountUuid: string, lastSeen: number}>|null}
+   */
+  exportPinState(now = /** @type {any} */ (this.sessionTracker)._now()) {
+    if (!this.affinityEnabled) return null;
+    // Only the pins persist. The U12 soft-move marks and blocked runs stay in
+    // memory: a blocked run ends by itself within about 60 s, and a lost soft
+    // mark only delays a soft move.
+    const tracker = /** @type {any} */ (this.sessionTracker);
+    const rows = [];
+    for (const { sessionId, bucket, idx } of this.sessionTracker.livePins(now)) {
+      const accountUuid = this.accounts[idx]?.accountUuid;
+      const s = tracker.sessions.get(sessionId);
+      if (!accountUuid || !s) continue;
+      // A request still in flight keeps the conversation live however long ago
+      // it started: it is seen now.
+      const lastSeen = s.inFlight > 0 ? now : s.lastSeen;
+      if (now - lastSeen > PIN_PERSIST_IDLE_MS) continue;
+      rows.push({ key: sessionId, bucket, accountUuid, lastSeen });
+    }
+    return rows;
+  }
+
+  /**
+   * Fork U7 (R14, KTD9): restore pins saved by exportPinState. Each row maps
+   * its UUID to the account's current index and keeps its saved last-seen
+   * time, so the tracker forgets it on the schedule it would have had without
+   * the restart. Dropped: rows idle past PIN_PERSIST_IDLE_MS, rows whose
+   * account is gone, disabled, or not uniquely named by the UUID (one person in
+   * two orgs), rows for a conversation already pinned in this process, and
+   * rows past the first MAX_SESSIONS conversation keys. A table that is not a
+   * list, holds malformed rows, or passes that cap costs one warning that
+   * quotes nothing from the file. No-op with affinity off.
+   *
+   * @param {unknown} saved
+   * @param {number} [now]
+   */
+  restorePinState(saved, now = /** @type {any} */ (this.sessionTracker)._now()) {
+    if (!this.affinityEnabled || saved == null) return;
+    const warn = () => console.warn('[TeamClaude] Ignoring an unreadable pin table in the saved state');
+    if (!Array.isArray(saved)) { warn(); return; }
+    let malformed = false;
+    // A table exportPinState wrote never names more than MAX_SESSIONS
+    // conversations. Past that, each new key would make the tracker sweep and
+    // evict (O(n) per row), and a hand-edited file could stall startup.
+    const keys = new Set();
+    let overCap = false;
+    for (const row of saved) {
+      const { key, bucket, accountUuid, lastSeen } = row && typeof row === 'object' ? row : /** @type {any} */ ({});
+      if (typeof key !== 'string' || !key || typeof bucket !== 'string' || !bucket
+        || typeof accountUuid !== 'string' || !accountUuid || !Number.isFinite(lastSeen)) {
+        malformed = true;
+        continue;
+      }
+      if (!keys.has(key)) {
+        if (keys.size >= MAX_SESSIONS) { overCap = true; continue; }
+        keys.add(key);
+      }
+      // A time ahead of this clock (a skewed or edited file) counts as now.
+      const seen = Math.min(lastSeen, now);
+      if (now - seen > PIN_PERSIST_IDLE_MS) continue;
+      const owners = this.accounts.filter(a => a.accountUuid === accountUuid);
+      if (owners.length !== 1 || owners[0].disabled) continue;
+      if (this.sessionTracker.pinnedAccount(key, bucket, now) != null) continue;
+      const s = this.sessionTracker.writePin(key, owners[0].index, bucket, seen);
+      if (s && s.lastSeen < seen) s.lastSeen = seen;
+    }
+    if (malformed || overCap) warn();
   }
 
   /**

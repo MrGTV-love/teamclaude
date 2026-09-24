@@ -298,6 +298,14 @@ async function serverCommand() {
     return null;
   });
   if (savedState?.quota) accountManager.restoreQuotaState(savedState.quota);
+  // Fork U7 (R14, KTD9): live conversation pins, after quota so a bad pin
+  // table can never cost the quota state. A no-op with affinity off, and a
+  // file from plain 1.1.21 simply has no `pins` key.
+  try {
+    accountManager.restorePinState(savedState?.pins);
+  } catch (err) {
+    console.warn(`[TeamClaude] Ignoring the saved pin table: ${err.message}`);
+  }
 
   // Per-client usage (proxy.clientKeys). Restored alongside quota so the
   // per-client counters survive a restart the same way rotation state does.
@@ -310,9 +318,17 @@ async function serverCommand() {
   // soonest-resetting weekly window) instead of defaulting to the first one.
   accountManager.selectActiveAccount();
 
+  // What the state file holds. Fork U7: plus the pin table when affinity is on
+  // (exportPinState is null with it off, and the key is left out). An
+  // unmodified 1.1.21 reads only the keys it knows, so the extra one is inert.
+  const stateSnapshot = () => {
+    const pins = accountManager.exportPinState();
+    return { quota: accountManager.exportQuotaState(), clients: clientUsage.export(), usageDimensions: dimensionUsage.export(), ...(pins ? { pins } : {}) };
+  };
+
   // Periodically persist quota (and once more on shutdown) to the state file.
   const persistQuotaState = () =>
-    saveState({ quota: accountManager.exportQuotaState(), clients: clientUsage.export(), usageDimensions: dimensionUsage.export() })
+    saveState(stateSnapshot())
       .catch(err => console.error(`[TeamClaude] Failed to save quota state: ${err.message}`));
   let quotaSaveInterval = null;
 
@@ -847,7 +863,7 @@ async function serverCommand() {
    */
   async function writeShutdownState(unlessChangedFrom) {
     try {
-      return await saveStateGuarded({ quota: accountManager.exportQuotaState(), clients: clientUsage.export(), usageDimensions: dimensionUsage.export() }, unlessChangedFrom);
+      return await saveStateGuarded(stateSnapshot(), unlessChangedFrom);
     } catch (err) {
       console.error(`[TeamClaude] Failed to save quota state: ${err.message}`);
       return null;

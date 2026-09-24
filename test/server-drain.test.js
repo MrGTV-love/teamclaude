@@ -55,11 +55,15 @@ async function slowUpstream() {
   return {
     url: `http://127.0.0.1:${port}`,
     release() { released = true; for (const f of waiting.splice(0)) f(); },
+    /** Finish only the oldest held stream. */
+    releaseOne() { waiting.shift()?.(); },
     close() { server.closeAllConnections(); server.close(); },
   };
 }
 
-async function startProxy({ upstreamUrl, drainSeconds }) {
+// `pins` (U7) turns affinity on and gives the account a UUID, which is what a
+// pin is saved under; the other tests keep the baseline.
+async function startProxy({ upstreamUrl, drainSeconds, pins = false }) {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-drain-'));
   const configPath = join(dir, 'config.json');
   const statePath = join(dir, 'config.state.json');
@@ -70,8 +74,9 @@ async function startProxy({ upstreamUrl, drainSeconds }) {
     upstreamProxy: false,
     autoUpdate: false,
     switchThreshold: 0.98,
-    affinity: { drainSeconds },
-    accounts: [{ name: 'test', type: 'apikey', apiKey: 'sk-test' }],
+    ...(pins ? { distributeSessions: true } : {}),
+    affinity: pins ? { enabled: true, drainSeconds } : { drainSeconds },
+    accounts: [{ name: 'test', type: 'apikey', apiKey: 'sk-test', ...(pins ? { accountUuid: 'uuid-drain' } : {}) }],
   }));
   const child = spawn(process.execPath, [cliPath, 'server', '--headless'], {
     env: { ...process.env, TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_DISABLE_AUTOUPDATE: '1' },
@@ -108,7 +113,7 @@ async function startProxy({ upstreamUrl, drainSeconds }) {
 // A streaming request through the proxy. `firstChunk` resolves when the client
 // has the first bytes (so the request is surely in flight); `done` resolves with
 // the whole body and whether it ended cleanly or was cut.
-function streamThroughProxy(port) {
+function streamThroughProxy(port, { sessionId = null } = {}) {
   let onFirst;
   const firstChunk = new Promise(resolve => { onFirst = resolve; });
   const done = new Promise(resolve => {
@@ -117,7 +122,7 @@ function streamThroughProxy(port) {
     const settle = (complete) => { if (!settled) { settled = true; resolve({ body, complete, at: Date.now() }); } };
     const req = http.request({
       host: '127.0.0.1', port, path: '/v1/messages', method: 'POST', agent: false,
-      headers: { 'content-type': 'application/json', 'x-api-key': CLIENT_KEY },
+      headers: { 'content-type': 'application/json', 'x-api-key': CLIENT_KEY, ...(sessionId ? { 'x-claude-code-session-id': sessionId } : {}) },
     }, res => {
       res.setEncoding('utf8');
       res.on('data', c => { body += c; onFirst(); });
@@ -217,10 +222,52 @@ test('a second SIGTERM during the drain exits at once', async () => {
   }
 });
 
-// TODO(U7): once pin persistence exists, extend this to the plan's scenario
-// "Pin last-seen times written after the drain match the last request, not the
-// moment the signal arrived". The general form is tested here: state saved
-// after the drain includes what requests that finished during it recorded.
+// U7 closes the plan's scenario "Pin last-seen times written after the drain
+// match the last request, not the moment the signal arrived".
+test('U7: pin last-seen times written after the drain match the last request, not the moment the signal arrived', async () => {
+  const upstream = await slowUpstream();
+  const proxy = await startProxy({ upstreamUrl: upstream.url, drainSeconds: 20, pins: true });
+  try {
+    // Two conversations in flight. The first ends early in the drain; the
+    // second holds the drain open, so the post-drain save comes well after the
+    // first request ended. A save-time stamp would then land after the second
+    // release and fail the upper bound below.
+    const stream = streamThroughProxy(proxy.port, { sessionId: 'drain-session' });
+    await stream.firstChunk;
+    const holder = streamThroughProxy(proxy.port, { sessionId: 'drain-holder' });
+    await holder.firstChunk;
+    const signalAt = Date.now();
+    proxy.child.kill('SIGTERM');
+    await proxy.waitFor(/Draining/);
+    await sleep(500);
+    const releasedAt = Date.now();
+    upstream.releaseOne();
+    const first = await stream.done;
+    await sleep(1000);
+    const holderReleasedAt = Date.now();
+    upstream.release();
+    await holder.done;
+    const exit = await proxy.exited;
+    assert.equal(exit.code, 0);
+    assert.equal(first.complete, true);
+    const state = JSON.parse(await readFile(proxy.statePath, 'utf8'));
+    assert.equal(state.pins?.length, 2, 'the post-drain save carries the pin table');
+    // The pin key is the session id plus a per-client suffix.
+    const pin = state.pins.find(p => p.key.startsWith('drain-session/'));
+    assert.ok(pin, `the first conversation has a saved pin: ${JSON.stringify(state.pins.map(p => p.key))}`);
+    assert.equal(pin.accountUuid, 'uuid-drain');
+    assert.ok(pin.lastSeen >= releasedAt,
+      `last-seen ${pin.lastSeen - signalAt} ms after the signal: it predates the end of the drained request`);
+    assert.ok(pin.lastSeen < holderReleasedAt,
+      `last-seen ${pin.lastSeen - first.at} ms after the request ended: it is the save time, not the last request`);
+  } finally {
+    upstream.close();
+    await proxy.cleanup();
+  }
+});
+
+// The general form: state saved after the drain includes what requests that
+// finished during it recorded.
 test('state saved after the drain reflects requests that finished during it', async () => {
   const upstream = await slowUpstream();
   const proxy = await startProxy({ upstreamUrl: upstream.url, drainSeconds: 20 });
