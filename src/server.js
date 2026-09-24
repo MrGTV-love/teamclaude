@@ -2591,8 +2591,8 @@ export async function acquireStreamSlot(accountManager, account, ctx) {
  * as upstream's own relay does, less the time already held; none when upstream
  * sent none (KTD8: nothing invented).
  *
- * A detour or hop is per-request (KTD6): it moves via ctx.hopTo and writes no
- * pin beyond what upstream's selection already does.
+ * A detour or hop is per-request (KTD6): it moves via ctx.hopTo, writes no
+ * pin (pinWriteFor) and names itself in the record's switchReason (U11).
  *
  * @param {any} a
  * @returns {Promise<void>}
@@ -2659,6 +2659,7 @@ async function affinityRateLimit429(a) {
     if (alt) {
       ctx.hopTo = alt.index;
       ctx.tried.add(account.index);
+      if (ctx.record) ctx.record.switchReason = 'detour_headerless';
       console.log(`[TeamClaude] 429 with no rate-limit headers on "${account.name}" — hopping this request to "${alt.name}"`
         + (refusal ? ` (${safeLine(refusal)})` : ''));
       return retry(retryCount + 1);
@@ -2709,6 +2710,7 @@ async function affinityRateLimit429(a) {
   if (decision === 'detour' && alt) {
     ctx.hopTo = alt.index;
     ctx.tried.add(account.index);
+    if (ctx.record) ctx.record.switchReason = 'detour_throttle';
     console.log(`[TeamClaude] Rate-limit 429 on "${account.name}" — a ${Math.ceil(decisionWaitMs / 1000)}s wait does not fit this request; detouring it to "${alt.name}"`);
     return retry(retryCount + 1);
   }
@@ -2721,6 +2723,47 @@ async function affinityRateLimit429(a) {
   if (clientGone(res)) { ctx.abandoned = true; return; }
   const secs = clientRetryAfter();
   giveBack(secs != null ? `Rate limited; retry in ${secs}s.` : 'Rate limited.');
+}
+
+/**
+ * The pin-write rule (U11, KTD6): whether this attempt writes the
+ * conversation's pin, and the switch reason a write carries.
+ *
+ * With affinity off, every attempt writes, as upstream does. With it on:
+ *  - an attempt the caller marked as a move (`ctx.pinMove`: a quota switch
+ *    here, U12's R8 moves) writes, with that reason, and consumes the mark;
+ *  - a hop (`hopTo`: a 429, 5xx or queue-timeout detour, a same-account
+ *    retry) never writes;
+ *  - otherwise selection's reported reason decides: a new placement writes, a
+ *    pin whose account can no longer serve writes with `account_unavailable`,
+ *    and a pinned, excluded-but-still-serving or rolled-over pin does not;
+ *  - an attempt that consulted no pin (distribution off, a /tc-acct pin)
+ *    writes only a first placement.
+ *
+ * @param {any} accountManager
+ * @param {any} ctx
+ * @param {{reason?: string, pinUnavailable?: boolean}} selection
+ * @param {number|null} hopTo
+ * @returns {{write: boolean, reason?: string}}
+ */
+export function pinWriteFor(accountManager, ctx, selection, hopTo) {
+  if (!ctx.affinity) return { write: true };
+  if (ctx.pinMove) {
+    const reason = ctx.pinMove;
+    ctx.pinMove = null;
+    return { write: true, reason };
+  }
+  if (hopTo != null) return { write: false };
+  switch (selection.reason) {
+    case 'new_placement': return { write: true };
+    case 'pin_excluded':
+      return selection.pinUnavailable ? { write: true, reason: 'account_unavailable' } : { write: false };
+    case 'pinned':
+    case 'rollover':
+      return { write: false };
+    default:
+      return { write: !accountManager.hasSessionPin(ctx.pinKey, ctx.model) };
+  }
 }
 
 export async function forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, useSx) {
@@ -2924,18 +2967,20 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // Pin this conversation to the serving account for the model's weekly bucket
   // (for affinity) and keep it "active" in the running-sessions readout. Passive
   // when distribution is off.
-  // Not on the account a stream-queue detour sent this request to (U5, KTD6):
-  // the detour is this one request's, and the conversation stays pinned where
-  // it was. (U11 owns the pin writes as a whole.)
-  if (ctx.streamDetourIndex == null || ctx.streamDetourIndex !== account.index) {
-    accountManager.recordSession(ctx.pinKey, account.index, ctx.model);
-  }
+  // With affinity on (U11, KTD6) every attempt is a visit, but only a new
+  // placement, a marked move or a pin whose account can no longer serve writes
+  // the pin: a detour or retry is this one request's, and the conversation
+  // stays pinned where it was.
+  const pinWrite = pinWriteFor(accountManager, ctx, selection, hopTo);
+  accountManager.recordSession(ctx.pinKey, account.index, ctx.model, { writePin: pinWrite.write });
+  if (pinWrite.reason && ctx.record) ctx.record.switchReason = pinWrite.reason;
   hooks.onRequestRouted?.(reqId, { account: account.name });
 
   // Refresh OAuth token if needed
   await accountManager.ensureTokenFresh(account.index);
   if (account.status === 'error' && retryCount < maxRetries) {
     ctx.tried.add(account.index);
+    if (ctx.affinity && ctx.record) ctx.record.switchReason = 'detour_error_status';
     return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
   }
 
@@ -3065,15 +3110,18 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         if (ctx.pinnedIndex != null) {
           if (accountManager.accounts[ctx.pinnedIndex] !== account) ctx.tried.add(ctx.pinnedIndex);
         } else if (accountManager.accounts[account.index] === account) ctx.tried.add(account.index);
+        // Named as a per-request move; when the account that went away was the
+        // conversation's pin, the next attempt's pin write replaces this with
+        // 'account_unavailable'.
+        if (ctx.record) ctx.record.switchReason = 'detour_error_status';
         return forwardAgain(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
       }
       if (got.kind === 'detour') {
         // One request, per-request (KTD6): ctx.hopTo takes it there without
-        // moving the fleet cursor, and streamDetourIndex keeps the attempt from
-        // writing the conversation's pin.
+        // moving the fleet cursor, and as a hop it writes no pin (pinWriteFor).
         console.log(`[TeamClaude] "${account.name}" is at its stream cap past the queue wait — detouring this request to "${got.alt.name}"`);
         ctx.hopTo = got.alt.index;
-        ctx.streamDetourIndex = got.alt.index;
+        if (ctx.record) ctx.record.switchReason = 'detour_queue_timeout';
         return forwardAgain(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
       }
       if (got.kind === 'exhausted') {
@@ -3133,6 +3181,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     if (ctx.pinnedIndex == null && retryCount < maxRetries && accountManager.isEntitlementDenied(account.index)) {
       accountManager.release(account.index, { successful: false });
       ctx.tried.add(account.index);
+      if (ctx.affinity && ctx.record) ctx.record.switchReason = 'detour_entitlement';
       return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
     let upstreamRes;
@@ -3301,6 +3350,17 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
           accountManager.markRateLimited(account.index, hold);
         }
         ctx.tried.add(account.index);
+        // A quota switch moves the conversation, not just this request (U11,
+        // KTD6, R8): the next attempt writes the pin wherever it lands. Only
+        // when the account that ran out is the conversation's OWN pinned
+        // account (or it has none yet); a detour target running out is that
+        // one request's problem, and the conversation stays where it is.
+        if (ctx.affinity) {
+          const pinned = ctx.pinKey
+            ? accountManager.sessionTracker.pinnedAccount(ctx.pinKey, accountManager._weeklyBucketFor(ctx.model))
+            : null;
+          if ((pinned ?? account.index) === account.index) ctx.pinMove = 'quota_threshold';
+        }
         if (clientGone(res)) { ctx.abandoned = true; return; }
         return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
       }
@@ -3538,6 +3598,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         await upstreamRes.body?.cancel();
         ctx.serverErrorHopped = true;
         ctx.hopTo = alt.index;
+        if (ctx.affinity && ctx.record) ctx.record.switchReason = 'detour_5xx';
         ctx.tried.add(account.index);
         console.log(`[TeamClaude] Upstream ${upstreamRes.status} on "${account.name}" — failing over once to "${alt.name}"`);
         if (clientGone(res)) { ctx.abandoned = true; return; }
@@ -3567,6 +3628,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       (ctx.credentialRejected ??= new Set()).add(account.name);
       if (entitlementDenied) (ctx.entitlementDenied ??= new Set()).add(account.name);
       ctx.tried.add(account.index);
+      // Per-request (U11, KTD6): the pin stays; the next turn's selection sees
+      // an entitlement cooldown and moves it then.
+      if (ctx.affinity && ctx.record) ctx.record.switchReason = entitlementDenied ? 'detour_entitlement' : 'detour_error_status';
       const cooldown = deniedUntil
         ? `; OAuth entitlement cooldown until ${new Date(deniedUntil).toISOString()}`
         : '';
@@ -3608,6 +3672,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       }
       (ctx.credentialRejected ??= new Set()).add(account.name);
       ctx.tried.add(account.index);
+      if (ctx.affinity && ctx.record) ctx.record.switchReason = 'detour_error_status';
       console.error(`[TeamClaude] 401 on "${safeLine(account.name, 64)}"; failing over to another account`);
       if (clientGone(res)) { ctx.abandoned = true; return; }
       return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
@@ -3772,6 +3837,8 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // it for the rest of THIS request only and fail over to another account.
     if (retryCount < maxRetries && !res.headersSent) {
       ctx.tried.add(account.index);
+      // A per-request move (KTD6): the pin stays; the record names it.
+      if (ctx.affinity && ctx.record) ctx.record.switchReason = 'detour_error_status';
       return forwardAgain(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
     }
     ctx.status = 502;

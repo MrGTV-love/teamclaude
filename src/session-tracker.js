@@ -167,15 +167,40 @@ export class SessionTracker {
   // key that is not a string names no quota field there either: the session
   // simply keeps re-routing rather than the request path throwing.
   touch(sessionId, accountIndex = null, bucket = null, now = this._now()) {
+    const s = this.visit(sessionId, bucket, now);
+    if (s) this._writePin(s, accountIndex, bucket, now);
+    return s;
+  }
+
+  // The unconditional half of touch() (fork, U11/KTD6): the request was routed,
+  // so the session counts it, refreshes lastSeen and ages the bucket's pin in
+  // place — what placement load and expiry routing read — without moving that
+  // pin. A detour visits the account it lands on and leaves the conversation
+  // pinned where it was.
+  visit(sessionId, bucket = null, now = this._now()) {
     if (!sessionId) return null;
     const s = this._ensure(sessionId, now);
     s.lastSeen = now;
     s.count += 1;
+    const pin = typeof bucket === 'string' && bucket ? s.pins.get(bucket) : null;
+    if (pin) pin.at = now;
+    if (now - this._lastSweep > SWEEP_INTERVAL_MS) this.sweep(now);
+    return s;
+  }
+
+  // The conditional half (fork, U11/KTD6): re-pin `bucket` to `accountIndex`.
+  // Not a visit — the caller records that separately, once per attempt.
+  writePin(sessionId, accountIndex = null, bucket = null, now = this._now()) {
+    if (!sessionId) return null;
+    const s = this._ensure(sessionId, now);
+    this._writePin(s, accountIndex, bucket, now);
+    return s;
+  }
+
+  _writePin(s, accountIndex, bucket, now) {
     if (accountIndex != null && typeof bucket === 'string' && bucket) {
       s.pins.set(bucket, { idx: accountIndex, at: now });
     }
-    if (now - this._lastSweep > SWEEP_INTERVAL_MS) this.sweep(now);
-    return s;
   }
 
   // Mark a request for this session as started. A session with any request in

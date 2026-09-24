@@ -1235,22 +1235,75 @@ export class AccountManager {
           // switch would send it — pace it (issue #84).
           this._beginRamp(next);
           console.log(`[TeamClaude] Session pin on "${pinned.name}" released — its weekly window rolled over; re-routing to "${next.name}"`);
+          this._reportPin('rollover');
           return next;
         }
         // The traffic did not move, so the observation is left where it is and
         // the next request asks again.
         this._noteHeldRollover(pinned, model, advisorModel, exclude);
+        this._reportServed(pinIdx, idx, exclude);
         return pinned;
       }
       // Mirror _select's priority preemption so an operator's priority order
       // still wins over a session's stickiness.
       const betterExists = this.accounts.some(a =>
         this._isAvailable(a, model, advisorModel) && !exclude?.has(a.index) && (a.priority || 0) < (pinned.priority || 0));
-      if (!betterExists) return pinned;
+      if (!betterExists) {
+        this._reportServed(pinIdx, idx, exclude);
+        return pinned;
+      }
     }
     // No pin was usable, so this is a placement. Placing is aiming: it takes no
     // reading, and the next request to find the pin here takes it.
+    this._reportPin(pinIdx == null ? 'new_placement' : 'pin_excluded',
+      pinIdx != null && this._pinCannotServe(pinIdx, exclude));
     return this._pickLeastLoaded(exclude, model, advisorModel);
+  }
+
+  /**
+   * Why `_selectForSession` chose (fork, U11/KTD6), for the server's pin-write
+   * rule. Reported on the caller's `selection` out-parameter, beside
+   * `rolledOff`, and only while a walk is in progress:
+   *  - `pinned`: the bucket's own pin served.
+   *  - `new_placement`: the bucket had no pin; placed afresh (or beside the
+   *    conversation's pin for another family).
+   *  - `pin_excluded`: the bucket's pin could not take this request.
+   *    `pinUnavailable` says whether its account can no longer serve at all.
+   *  - `rollover`: expiry routing moved the pin's traffic off a rolled window.
+   * @param {'pinned'|'new_placement'|'pin_excluded'|'rollover'} reason
+   * @param {boolean} [pinUnavailable]
+   */
+  _reportPin(reason, pinUnavailable = false) {
+    if (!this._selectionDecision) return;
+    this._selectionDecision.reason = reason;
+    this._selectionDecision.pinUnavailable = pinUnavailable;
+  }
+
+  /** Report candidate `idx` serving: the bucket's own pin, a first placement
+   * for a bucket that had none (beside the conversation's other-family pin),
+   * or a fallback past the bucket's pin to that other-family pin.
+   * @param {number|null} pinIdx @param {number} idx @param {Set<number>|null} exclude */
+  _reportServed(pinIdx, idx, exclude) {
+    if (pinIdx == null) this._reportPin('new_placement');
+    else if (pinIdx === idx) this._reportPin('pinned');
+    else this._reportPin('pin_excluded', this._pinCannotServe(pinIdx, exclude));
+  }
+
+  /**
+   * Can the account a pin names no longer serve at all (fork, U11/KTD6)?
+   * Removed, disabled, or — when this request has not itself just tried it —
+   * errored (token refresh failed) or denied entitlement. An account this
+   * request tried and failed is a per-request retry: the pin stays, and the
+   * next turn's selection sees the state and moves it then. A quota hold, a
+   * pause or a family limit is not this: the account still serves.
+   * @param {number} idx
+   * @param {Set<number>|null} exclude
+   */
+  _pinCannotServe(idx, exclude) {
+    const account = this.accounts[idx];
+    if (!account || account.disabled) return true;
+    if (exclude?.has(idx)) return false;
+    return account.status === 'error' || this._entitlementDenied(account);
   }
 
   /** Where a new session goes, per the configured distribution mode. Adaptive
@@ -1454,7 +1507,12 @@ export class AccountManager {
    * that was degraded would pin a family to an account that never served it,
    * quite possibly one that cannot. Unclaimed means the session routes that
    * family afresh next request, which is what it did before it had a pin. */
-  recordSession(sessionId, accountIndex, model = null) {
+  //
+  // `writePin` (fork, U11/KTD6): false records the visit alone — count,
+  // last-seen and the pin's age — and leaves the pin where it is. The server
+  // passes false for a detour or retry with affinity on; everything else
+  // (and every call with affinity off) writes the pin as upstream does.
+  recordSession(sessionId, accountIndex, model = null, { writePin = true } = {}) {
     if (!sessionId) return;
     const bucket = this._weeklyBucketFor(model);
     // The pin alone: this runs before the destination's token is refreshed and
@@ -1462,12 +1520,23 @@ export class AccountManager {
     // SENT, and being sent somewhere is not arriving there. The observation is
     // taken where the evidence is, at the start of the NEXT request from
     // wherever this one left the pin (see _restOn).
-    this.sessionTracker.touch(sessionId, accountIndex, bucket);
+    if (writePin) this.sessionTracker.touch(sessionId, accountIndex, bucket);
+    else this.sessionTracker.visit(sessionId, bucket);
     // Except the FIRST one, which discards nothing: otherwise a session's
     // opening window is first-sighted a request late (see _firstSightOn).
     if (!this.expiryRouting.enabled || !this.expiryRouting.preempt) return;
     this._firstSightOn(this.sessionTracker.refsFor(sessionId, bucket, true),
       this.accounts[accountIndex]);
+  }
+
+  /** Whether this conversation already holds a pin for the model's weekly
+   * bucket (fork, U11): an attempt that bypassed selection writes one only as
+   * a first placement.
+   * @param {string|null} sessionId
+   * @param {string|null} [model] */
+  hasSessionPin(sessionId, model = null) {
+    if (!sessionId) return false;
+    return this.sessionTracker.pinnedAccount(sessionId, this._weeklyBucketFor(model)) != null;
   }
 
   /** Mark a session request as in flight / finished. Paired around the whole
