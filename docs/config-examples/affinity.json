@@ -1,0 +1,11 @@
+{
+  "distributeSessions": true,
+  "affinity": {
+    "enabled": true,
+    "streamCap": 3,
+    "queueWaitMs": 20000,
+    "requestBudgetMs": 120000,
+    "weeklyAllowedExemption": true,
+    "drainSeconds": 150
+  }
+}

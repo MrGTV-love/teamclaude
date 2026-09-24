@@ -1,0 +1,8 @@
+{
+  "distributeSessions": true,
+  "affinity": {
+    "enabled": false,
+    "weeklyAllowedExemption": true,
+    "drainSeconds": 150
+  }
+}
