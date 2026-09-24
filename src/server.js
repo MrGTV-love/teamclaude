@@ -1341,7 +1341,8 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       const ctx = { account: null, status: null, tried: new Set(), reauthed: new Set(), model, advisorModel, pinnedIndex, provider, holdBudgetMs: holdMs, pinKey, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), record };
       // The fork's per-request state (U4): the KTD8 deadline and the ladder.
       // Nothing is added with affinity off.
-      Object.assign(ctx, affinityRequestState(accountManager, config));
+      Object.assign(ctx, affinityRequestState(accountManager, config, Date.now(),
+        { agentThread: !!req.headers['x-claude-code-agent-id'] }));
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -2028,9 +2029,12 @@ function ladderFor(accountManager, timeScale) {
  * @param {object} accountManager
  * @param {any} config
  * @param {number} [now]
- * @returns {{deadlineAt?: number, affinity?: {ladder: BackoffLadder, timeScale: number, streamCap: number, queueWaitMs: number}}}
+ * @param {{agentThread?: boolean}} [request] `agentThread`: the request
+ *   carries `x-claude-code-agent-id`, so its conversation's cache TTL for a
+ *   soft move is the agent one (U12, KTD11).
+ * @returns {{deadlineAt?: number, affinity?: {ladder: BackoffLadder, timeScale: number, streamCap: number, queueWaitMs: number, agentThread: boolean}}}
  */
-export function affinityRequestState(accountManager, config, now = Date.now()) {
+export function affinityRequestState(accountManager, config, now = Date.now(), { agentThread = false } = {}) {
   if (!resolveAffinityEnabled(config)) return {};
   const timeScale = resolveBackoffTimeScale(config);
   return {
@@ -2038,6 +2042,7 @@ export function affinityRequestState(accountManager, config, now = Date.now()) {
     affinity: {
       ladder: ladderFor(accountManager, timeScale), timeScale,
       streamCap: resolveStreamCap(config), queueWaitMs: resolveQueueWaitMs(config),
+      agentThread,
     },
   };
 }
@@ -2705,6 +2710,9 @@ async function affinityRateLimit429(a) {
       ctx.hopTo = alt.index;
       ctx.tried.add(account.index);
       if (ctx.record) ctx.record.switchReason = 'detour_headerless';
+      // Counted toward a soft move (U12, KTD11) only if another account then
+      // serves this request: see the success path in forwardRequest.
+      (ctx.headerlessOn ??= new Set()).add(account.index);
       console.log(`[TeamClaude] 429 with no rate-limit headers on "${account.name}" — hopping this request to "${alt.name}"`
         + (refusal ? ` (${safeLine(refusal)})` : ''));
       return retry(retryCount + 1);
@@ -2725,6 +2733,9 @@ async function affinityRateLimit429(a) {
   // Extends a pause already standing, never shortens it.
   const pauseMs = throttlePauseMs(waitMs, timeScale);
   accountManager.pauseAccount(account.index, pauseMs / 1000, admittedLoad);
+  // One more attempt in the account's run of 429s (U12, KTD11): what its
+  // conversations' blocked threshold reads.
+  accountManager.noteThrottle(account.index);
   sx?.noteRateLimited(Math.max(1, Math.ceil(pauseMs / 1000)));
 
   const now = Date.now();
@@ -2805,6 +2816,9 @@ export function pinWriteFor(accountManager, ctx, selection, hopTo) {
       return selection.pinUnavailable ? { write: true, reason: 'account_unavailable' } : { write: false };
     case 'pinned':
     case 'rollover':
+    // An R8 move (U12) writes through ctx.pinMove; one left unmarked fell
+    // back onto the pinned account, and moved nothing.
+    case 'pin_move':
       return { write: false };
     default:
       return { write: !accountManager.hasSessionPin(ctx.pinKey, ctx.model) };
@@ -2852,8 +2866,14 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     : null;
   // What this attempt's selection decided beyond which account it returned.
   // Carried on ctx rather than read straight back, because the failover hops
-  // below run after an upstream round trip.
+  // below run after an upstream round trip. It also carries two inputs in
+  // (U12): whether this is an agent thread, whose cache TTL a soft move waits
+  // out; and whether this attempt follows a quota switch off the
+  // conversation's own account, whose destination must be a healthy account.
+  /** @type {{agentThread?: boolean, quotaSwitch?: boolean, reason?: string, moveReason?: string, pinUnavailable?: boolean, rolledOff?: Set<number>}} */
   const selection = {};
+  if (ctx.affinity?.agentThread) selection.agentThread = true;
+  if (ctx.affinity && ctx.pinMove === 'quota_threshold') selection.quotaSwitch = true;
   // A pin bypasses selection entirely, so the provider partition has to be
   // enforced here too — otherwise TC_ACCT aimed at a Claude subscription would
   // serve a Codex request from it, sending an OpenAI-shaped body to
@@ -3016,6 +3036,13 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // placement, a marked move or a pin whose account can no longer serve writes
   // the pin: a detour or retry is this one request's, and the conversation
   // stays pinned where it was.
+  // An R8 move selection chose (U12): mark the attempt so the pin-write rule
+  // writes the pin with its reason. Not when the walk fell back onto the very
+  // account the conversation is pinned to — that is no move.
+  if (selection.moveReason && ctx.pinKey && account.index !== accountManager.sessionTracker
+    .pinnedAccount(ctx.pinKey, accountManager._weeklyBucketFor(ctx.model))) {
+    ctx.pinMove = selection.moveReason;
+  }
   const pinWrite = pinWriteFor(accountManager, ctx, selection, hopTo);
   accountManager.recordSession(ctx.pinKey, account.index, ctx.model, { writePin: pinWrite.write });
   if (pinWrite.reason && ctx.record) ctx.record.switchReason = pinWrite.reason;
@@ -3278,7 +3305,19 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // _selectProbe) clear its own hold and return the fleet to service.
     if (upstreamRes.status !== 429) accountManager.clearRateLimited(account.index);
     // The account served: its next throttle starts the ladder from the bottom.
-    if (ctx.affinity && upstreamRes.status < 400) ctx.affinity.ladder.reset(account);
+    if (ctx.affinity && upstreamRes.status < 400) {
+      ctx.affinity.ladder.reset(account);
+      // Its run of 429s is over too (U12), and every account that refused this
+      // request with a headerless 429 before another served it gets that count.
+      // A request sent before the run's first 429 ends nothing (sentAt).
+      accountManager.noteServed(account.index, sentAt);
+      if (ctx.headerlessOn) {
+        for (const i of ctx.headerlessOn) {
+          if (i !== account.index) accountManager.noteHeaderlessRecovered(i, ctx.pinKey, ctx.model);
+        }
+        ctx.headerlessOn = null;
+      }
+    }
 
     // Two kinds of 429 are handled differently below: a quota rejection rotates
     // to another account; a transient rate-limit throttle pauses + retries the

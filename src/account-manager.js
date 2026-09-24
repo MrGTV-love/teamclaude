@@ -333,6 +333,49 @@ export function resolveWeeklyAllowedExemption(config) {
   return config?.affinity?.weeklyAllowedExemption !== false;
 }
 
+/**
+ * The move rule's thresholds (fork U12, R8, KTD11). The defaults are KTD11's
+ * starting numbers. `affinity.moveRule` may override any of them with a
+ * positive number — for tests that walk the thresholds in milliseconds; it is
+ * not documented for operators.
+ * @param {{moveRule?: Record<string, unknown>|null}|null|undefined} affinity
+ * @returns {{blockedAttempts: number, blockedSpreadMs: number, blockedPauseMs: number,
+ *   headerlessCount: number, headerlessWindowMs: number, mainCacheTtlMs: number, agentCacheTtlMs: number}}
+ */
+export function resolveMoveRule(affinity) {
+  /** @type {Record<string, number>} */
+  const rule = {
+    // Blocked: at least 3 attempts on the account spread over at least 60 s,
+    // all 429s; or paused continuously for more than 60 s since the first
+    // pause in its current run of 429s.
+    blockedAttempts: 3, blockedSpreadMs: 60_000, blockedPauseMs: 60_000,
+    // Headerless: 3 that were then served by another account, inside 60 s.
+    headerlessCount: 3, headerlessWindowMs: 60_000,
+    // The soft wait: the conversation's cache TTL.
+    mainCacheTtlMs: 60 * 60_000, agentCacheTtlMs: 5 * 60_000,
+  };
+  const overrides = affinity?.moveRule;
+  if (overrides && typeof overrides === 'object') {
+    for (const key of Object.keys(rule)) {
+      const v = overrides[key];
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) rule[key] = v;
+    }
+  }
+  return /** @type {any} */ (rule);
+}
+
+// Soft move marks are one per conversation and bucket; bounded so a flood of
+// unique conversation keys cannot grow the map without limit.
+const MAX_SOFT_MOVES = 4096;
+/** @param {string} sessionId @param {string} bucket */
+const softMoveKey = (sessionId, bucket) => `${bucket}\u0000${sessionId}`;
+// Pin unavailability that is the conversation's own account at its quota
+// switch threshold (R13): its conversations move, as upstream moves them.
+// The switch threshold itself ('quota'), upstream's own rejected verdict, a
+// quota hold (markRateLimited) and an operator budget cap. Not the legacy
+// 'exhausted' status, which nothing sets any more.
+const QUOTA_MOVE_REASONS = new Set(['quota', 'upstream-rejected', 'throttled', 'capped']);
+
 export class AccountManager {
   /**
    * @param {Array<Object>} accounts  config entries, credentials resolved
@@ -474,6 +517,18 @@ export class AccountManager {
     // priority and rollover preemption, and placement ranks by headroom. The
     // same test as the server's resolveAffinityEnabled; off is upstream.
     this.affinityEnabled = affinity?.enabled === true;
+    // Fork U12 (R8, KTD11): the move rule. Per account, the current run of
+    // throttle 429s (reset by a success) and the recent headerless 429s a
+    // request then got served elsewhere; per conversation and bucket, a soft
+    // move mark naming the account it is about. Keyed by the account object,
+    // like the stream gates, so a removeAccount re-index keeps them straight.
+    this.moveRule = resolveMoveRule(affinity);
+    /** @type {WeakMap<object, {count: number, firstAt: number, lastAt: number}>} */
+    this._blockedRuns = new WeakMap();
+    /** @type {WeakMap<object, number[]>} */
+    this._headerlessRecoveries = new WeakMap();
+    /** @type {Map<string, object>} */
+    this._softMoves = new Map();
     // Fork U5 (R5, KTD5): one stream gate per account, made on first use by a
     // request with affinity on. Keyed by the account object, which survives a
     // removeAccount re-index; nothing here exists with affinity off.
@@ -548,10 +603,11 @@ export class AccountManager {
   /** Hot-apply the weekly exemption, and (fork U6) `affinity.enabled`'s
    * routing rules, from a reloaded `affinity` config object — the whole object
    * the reload hands over, so both copies the manager holds follow it.
-   * @param {{weeklyAllowedExemption?: unknown, enabled?: unknown}|null|undefined} affinity */
+   * @param {{weeklyAllowedExemption?: unknown, enabled?: unknown, moveRule?: Record<string, unknown>|null}|null|undefined} affinity */
   setWeeklyAllowedExemption(affinity) {
     this.weeklyAllowedExemption = resolveWeeklyAllowedExemption({ affinity });
     this.affinityEnabled = affinity?.enabled === true;
+    this.moveRule = resolveMoveRule(affinity);
   }
 
   /**
@@ -864,6 +920,130 @@ export class AccountManager {
     // the pause branch; once it lifts, _rampCap counts from here and releases the
     // backlog gradually (startConc, then +stepConc per step).
     if (this.ramp.enabled) account.rampStartedAt = account.pausedUntil;
+  }
+
+  /**
+   * Record a header-bearing throttle 429 on an account (fork U12, KTD11): one
+   * more attempt in its current run of 429s. The first one of a run is also
+   * the first pause of the run (the throttle path pauses on every one). A run
+   * that has ended (see _blockedRunEnded) is history: this 429 starts a new one.
+   * @param {number} index
+   * @param {number} [now]
+   */
+  noteThrottle(index, now = Date.now()) {
+    const account = this.accounts[index];
+    if (!account) return;
+    const run = this._blockedRuns.get(account);
+    if (!run || this._blockedRunEnded(index, run, now)) {
+      this._blockedRuns.set(account, { count: 1, firstAt: now, lastAt: now });
+      return;
+    }
+    run.count += 1;
+    run.firstAt = Math.min(run.firstAt, now);
+    run.lastAt = Math.max(run.lastAt, now);
+  }
+
+  /**
+   * Whether an account's run of 429s has ended without a success (fork U12,
+   * KTD11): nothing added to it for longer than `blockedSpreadMs`, and the
+   * account not paused continuously since its last 429 — a pause standing now
+   * that began after that 429 is a new pause, not the run's. Three 429s spread
+   * over hours are three runs, not one.
+   * @param {number} index
+   * @param {{lastAt: number}} run
+   * @param {number} now
+   */
+  _blockedRunEnded(index, run, now) {
+    if (now - run.lastAt <= this.moveRule.blockedSpreadMs) return false;
+    const since = this.accounts[index]?.pausedSince;
+    return !(this.isPaused(index, now) && since != null && since <= run.lastAt);
+  }
+
+  /** The account served (fork U12): its run of 429s is over — unless the
+   * request that got served was sent before the run's first 429 (a burst in
+   * flight when it began), which says nothing about the run.
+   * @param {number} index
+   * @param {number|null} [sentAt]  when the served request left for upstream */
+  noteServed(index, sentAt = null) {
+    const account = this.accounts[index];
+    if (!account) return;
+    const run = this._blockedRuns.get(account);
+    if (run && sentAt != null && sentAt < run.firstAt) return;
+    this._blockedRuns.delete(account);
+  }
+
+  /** Read-only copy of the account's current run of throttle 429s, or null.
+   * @param {number} index */
+  blockedRun(index) {
+    const account = this.accounts[index];
+    const run = account && this._blockedRuns.get(account);
+    return run ? { ...run } : null;
+  }
+
+  /**
+   * Whether the account has stayed blocked past KTD11's threshold (fork U12,
+   * R8): at least `blockedAttempts` throttled attempts spread over at least
+   * `blockedSpreadMs`, all 429s (no success since the first); or paused
+   * continuously for more than `blockedPauseMs` since the first pause in that
+   * run — the pause standing now began no later than the run's first 429. A
+   * run that has ended (_blockedRunEnded) is history rather than a block: the
+   * account may well serve now, and the next attempt on it will say.
+   * @param {number} index
+   * @param {number} [now]
+   */
+  isBlocked(index, now = Date.now()) {
+    const account = this.accounts[index];
+    const run = account && this._blockedRuns.get(account);
+    if (!run) return false;
+    if (this._blockedRunEnded(index, run, now)) {
+      this._blockedRuns.delete(account);
+      return false;
+    }
+    const { blockedAttempts, blockedSpreadMs, blockedPauseMs } = this.moveRule;
+    const since = account.pausedSince;
+    if (this.isPaused(index, now) && since != null && since <= run.firstAt
+        && now - since > blockedPauseMs) return true;
+    return run.count >= blockedAttempts && run.lastAt - run.firstAt >= blockedSpreadMs;
+  }
+
+  /**
+   * A headerless 429 on account `index` that the same request then got served
+   * by another account (fork U12, KTD11). Such 429s follow the request, not
+   * the account, so they never move a conversation at once; `headerlessCount`
+   * of them inside `headerlessWindowMs` mark the request's conversation for a
+   * soft move — only when `index` is that conversation's own pinned account
+   * (KTD6: a detour target's trouble never moves the conversation).
+   * @param {number} index
+   * @param {string|null} sessionId  the conversation key
+   * @param {string|null} model
+   * @param {number} [now]
+   */
+  noteHeaderlessRecovered(index, sessionId, model = null, now = Date.now()) {
+    const account = this.accounts[index];
+    if (!account) return;
+    const { headerlessCount, headerlessWindowMs } = this.moveRule;
+    const recent = (this._headerlessRecoveries.get(account) || [])
+      .filter(t => now - t <= headerlessWindowMs);
+    recent.push(now);
+    // Only the newest few can decide anything.
+    if (recent.length > headerlessCount) recent.splice(0, recent.length - headerlessCount);
+    this._headerlessRecoveries.set(account, recent);
+    if (recent.length < headerlessCount || !sessionId) return;
+    const bucket = this._weeklyBucketFor(model);
+    if (this.sessionTracker.pinnedAccount(sessionId, bucket) !== index) return;
+    const key = softMoveKey(sessionId, bucket);
+    this._softMoves.delete(key);
+    if (this._softMoves.size >= MAX_SOFT_MOVES) {
+      const oldest = this._softMoves.keys().next().value;
+      if (oldest !== undefined) this._softMoves.delete(oldest);
+    }
+    this._softMoves.set(key, account);
+  }
+
+  /** Whether the conversation carries a soft move mark for the model's bucket.
+   * @param {string|null} sessionId @param {string|null} [model] */
+  hasSoftMove(sessionId, model = null) {
+    return !!sessionId && this._softMoves.has(softMoveKey(sessionId, this._weeklyBucketFor(model)));
   }
 
   /** Keep an OAuth-policy-denied account out of automatic rotation temporarily.
@@ -1224,6 +1404,24 @@ export class AccountManager {
     for (const idx of this.sessionTracker.pinnedAccounts(sessionId)) {
       if (!candidates.includes(idx)) candidates.push(idx);
     }
+    // Fork U12 (R8, R13): the bucket's pinned account at its quota switch
+    // threshold is a hard move signal. Where the conversation goes is the
+    // same as today (the walk below); that it goes is a move, and the pin
+    // follows it. An account this request already tried is not a signal here:
+    // the quota switch in the server marks that move itself, and asks (the
+    // `quotaSwitch` selection input) for the same healthy destination.
+    const quotaMove = this.affinityEnabled && (this._selectionDecision?.quotaSwitch === true
+      || (pinIdx != null && !exclude?.has(pinIdx)
+        && QUOTA_MOVE_REASONS.has(this.unavailableReason(this.accounts[pinIdx], model, advisorModel) ?? '')));
+    // Fork U12 (KTD11): a soft move mark on a conversation the tracker has
+    // since forgotten. The tracker forgets a conversation idle past its known
+    // TTL (an hour), which is at least the cache TTL a soft move waits out, so
+    // the move is due: this placement is it, and it does not land back on the
+    // account the mark is about.
+    if (this.affinityEnabled && !quotaMove && pinIdx == null) {
+      const soft = this._softPlacement(sessionId, bucket, exclude, model, advisorModel);
+      if (soft) return soft;
+    }
     for (const idx of candidates) {
       const pinned = this.accounts[idx];
       if (!pinned) continue;
@@ -1231,13 +1429,21 @@ export class AccountManager {
       // while this account was out of reach is still there to be found when
       // traffic returns to it.
       if (!this._isAvailable(pinned, model, advisorModel) || exclude?.has(idx)) continue;
+      // A quota move goes to a healthy account (U12): not one of the
+      // conversation's other accounts that is inside its own pause or blocked.
+      if (quotaMove && (this.isPaused(idx) || this.isBlocked(idx))) continue;
       // Fork KTD7: with affinity on, a healthy pin beats both preemptions
       // below. Each of them moves a conversation that is being served fine,
       // and the cache rebuild that costs is what affinity exists to avoid; a
       // pin moves only when its account cannot take the request (above) or on
       // an R8 move signal.
       if (this.affinityEnabled) {
-        this._reportServed(pinIdx, idx, exclude);
+        if (idx === pinIdx) {
+          const moved = this._movePin(sessionId, bucket, idx, exclude, model, advisorModel);
+          if (moved) return moved;
+        }
+        if (quotaMove) this._reportMove('quota_threshold');
+        else this._reportServed(pinIdx, idx, exclude);
         return pinned;
       }
       // Rollover preemption (expiry routing): this candidate rolled over its
@@ -1276,9 +1482,141 @@ export class AccountManager {
     }
     // No pin was usable, so this is a placement. Placing is aiming: it takes no
     // reading, and the next request to find the pin here takes it.
+    if (quotaMove) {
+      // A quota move lands on the healthiest account, as any R8 move does
+      // (U12), so it does not pin onto one that moves it again next turn.
+      this._reportMove('quota_threshold');
+      return this._moveDestination(pinIdx, exclude, model, advisorModel)
+        ?? this._pickLeastLoaded(exclude, model, advisorModel);
+    }
     this._reportPin(pinIdx == null ? 'new_placement' : 'pin_excluded',
       pinIdx != null && this._pinCannotServe(pinIdx, exclude));
     return this._pickLeastLoaded(exclude, model, advisorModel);
+  }
+
+  /**
+   * A placement for a conversation that still carries a soft move mark (fork
+   * U12): the soft move, taken now. The destination is the healthiest account
+   * other than the one the mark is about (`_moveDestination`); the move is
+   * reported with 'soft_headerless' so the pin is written with that reason, and
+   * the mark is consumed. Returns null — an ordinary placement follows — when
+   * there is no mark, when its account has since been removed, or when no
+   * other account can take the conversation (the marked one is then the
+   * fallback, and the mark stands).
+   * @param {string} sessionId
+   * @param {string} bucket
+   * @param {Set<number>|null} exclude
+   * @param {string|null} model
+   * @param {string|null} advisorModel
+   * @returns {Record<string, any>|null}
+   */
+  _softPlacement(sessionId, bucket, exclude, model, advisorModel) {
+    const key = softMoveKey(sessionId, bucket);
+    const marked = /** @type {any} */ (this._softMoves.get(key));
+    if (!marked) return null;
+    if (this.accounts[marked.index] !== marked) {
+      this._softMoves.delete(key);
+      return null;
+    }
+    const dest = this._moveDestination(marked.index, exclude, model, advisorModel);
+    if (!dest) return null;
+    this._softMoves.delete(key);
+    this._reportMove('soft_headerless');
+    console.log(`[TeamClaude] Conversation placed on "${safeLine(dest.name, 64)}", off "${safeLine(marked.name, 64)}" (soft_headerless)`);
+    return dest;
+  }
+
+  /**
+   * The R8 move signals about the conversation's own pinned account `idx`
+   * that selection acts on (fork U12, KTD11), with the account the pin serves
+   * this request from. Hard: the blocked threshold moves the conversation
+   * now. Soft: a headerless mark moves it only once the conversation has been
+   * idle past its cache TTL, so the move costs no cache it still had. Either
+   * way it goes to the healthiest other account by the KTD2 order. Returns
+   * the destination and reports the move, or null to stay.
+   * @param {string} sessionId
+   * @param {string} bucket
+   * @param {number} idx
+   * @param {Set<number>|null} exclude
+   * @param {string|null} model
+   * @param {string|null} advisorModel
+   * @returns {Record<string, any>|null}
+   */
+  _movePin(sessionId, bucket, idx, exclude, model, advisorModel) {
+    /** @type {'blocked_threshold'|'soft_headerless'|null} */
+    let reason = null;
+    if (this.isBlocked(idx)) reason = 'blocked_threshold';
+    else if (this._softMoveDue(sessionId, bucket, idx)) reason = 'soft_headerless';
+    if (!reason) return null;
+    const dest = this._moveDestination(idx, exclude, model, advisorModel);
+    if (!dest) return null;
+    this._softMoves.delete(softMoveKey(sessionId, bucket));
+    this._reportMove(reason);
+    console.log(`[TeamClaude] Conversation pin on "${safeLine(this.accounts[idx].name, 64)}" moving to "${safeLine(dest.name, 64)}" (${reason})`);
+    return dest;
+  }
+
+  /**
+   * Whether the conversation's soft move mark on `idx` is due: the mark names
+   * this pin's account, and the conversation has been idle past its cache TTL
+   * (the agent TTL when the request carries an agent id; see
+   * `selection.agentThread`). Idle means nothing else of the conversation in
+   * flight and its newest pin untouched for the TTL — a pin is aged by every
+   * attempt and when the conversation's last request ends.
+   * @param {string} sessionId @param {string} bucket @param {number} idx
+   */
+  _softMoveDue(sessionId, bucket, idx) {
+    const key = softMoveKey(sessionId, bucket);
+    const marked = this._softMoves.get(key);
+    if (!marked) return false;
+    if (marked !== this.accounts[idx]) {
+      // The pin has moved on since the mark: it is about another account.
+      this._softMoves.delete(key);
+      return false;
+    }
+    const tracker = /** @type {any} */ (this.sessionTracker);
+    const now = tracker._now();
+    const s = tracker._live(sessionId, now);
+    if (!s || s.inFlight > 1) return false;
+    let newest = -Infinity;
+    for (const pin of s.pins.values()) newest = Math.max(newest, pin.at);
+    const { mainCacheTtlMs, agentCacheTtlMs } = this.moveRule;
+    const ttl = this._selectionDecision?.agentThread ? agentCacheTtlMs : mainCacheTtlMs;
+    return now - newest > ttl;
+  }
+
+  /**
+   * Where a moving pin goes (fork U12): the healthiest other account by the
+   * KTD2 order — not the account being left, and not one inside its own pause
+   * or blocked. With none of those, any other that is not blocked; with none
+   * at all, null, and the conversation stays.
+   * @param {number|null} idx  the account being left; null for a conversation
+   *   with no pin in this bucket (a quota switch on its first placement)
+   * @param {Set<number>|null} exclude
+   * @param {string|null} model
+   * @param {string|null} advisorModel
+   */
+  _moveDestination(idx, exclude, model, advisorModel) {
+    const away = new Set(exclude ?? []);
+    if (idx != null) away.add(idx);
+    const unhealthy = new Set(away);
+    for (const a of this.accounts) {
+      if (this.isPaused(a.index) || this.isBlocked(a.index)) unhealthy.add(a.index);
+    }
+    const healthiest = this._pickLeastLoaded(unhealthy, model, advisorModel);
+    if (healthiest) return healthiest;
+    const other = this._pickLeastLoaded(away, model, advisorModel);
+    return other && !this.isBlocked(other.index) ? other : null;
+  }
+
+  /** Report an R8 move (fork U12): the server marks the attempt, and U11's
+   * pin-write rule writes the pin with `moveReason`.
+   * @param {'blocked_threshold'|'quota_threshold'|'soft_headerless'} moveReason */
+  _reportMove(moveReason) {
+    if (!this._selectionDecision) return;
+    this._selectionDecision.reason = 'pin_move';
+    this._selectionDecision.moveReason = moveReason;
+    this._selectionDecision.pinUnavailable = false;
   }
 
   /**
