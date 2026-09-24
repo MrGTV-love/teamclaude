@@ -224,9 +224,12 @@ test('a request waiting for a stream slot does not hold upstream inFlight', { ti
     await until(() => active(am, 0) === 1);
     const second = post(port, { session: 's2' });
     assert.ok(await until(() => queued(am, 0) === 1));
-    // The first stream's inFlight was released at its headers; the waiter has
-    // not reached admit(), so the storm ramp sees no load from it.
-    assert.equal(am.accounts[0].inFlight, 0);
+    // The first stream's inFlight is released at its headers; the waiter has
+    // not reached admit(), so once those headers are out inFlight reads 0 while
+    // the waiter is still queued. A waiter that held inFlight would keep it at 1.
+    // (Polled: under load the first stream's headers can land after the queue.)
+    assert.ok(await until(() => am.accounts[0].inFlight === 0), `inFlight ${am.accounts[0].inFlight} with a waiter queued`);
+    assert.equal(queued(am, 0), 1, 'the second request is still waiting');
     await Promise.all([first, second]);
     await allZero(am);
   });
