@@ -970,6 +970,42 @@ export function clientSessionId(headers) {
   return typeof raw === 'string' && SESSION_ID_SHAPE.test(raw) ? raw : null;
 }
 
+// Claude Code's `metadata.user_id` is a stringified JSON object of a few short
+// ids, well under this. Anything longer is not that, and is not parsed.
+const METADATA_USER_ID_MAX_BYTES = 1024;
+
+/**
+ * The session id in the body's `metadata.user_id`, or null (fork, U13/KTD3).
+ * The conversation key's fallback when a request carries no session header:
+ * Claude Code sends `user_id` as a stringified JSON object whose `session_id`
+ * names the session. Anything else — a body that is not a JSON object, a flat
+ * string, JSON that does not parse, a value past the bound, a non-string id, or
+ * an id outside the header's charset — is no session, the same way a malformed
+ * header is. The value is never logged.
+ *
+ * The body is read with JSON.parse, so the answer is JSON.parse's (duplicate
+ * keys, escaped key spellings, invalid JSON). This runs only when affinity is
+ * on and the request carries no session header, which Claude Code always
+ * sends, so the one extra parse is off the common path.
+ *
+ * @param {Buffer} body
+ * @returns {string|null}
+ */
+export function metadataSessionId(body) {
+  if (!Buffer.isBuffer(body) || body.length === 0) return null;
+  try {
+    const root = JSON.parse(body.toString('utf8'));
+    const meta = root && typeof root === 'object' && !Array.isArray(root) ? root.metadata : null;
+    const userId = meta && typeof meta === 'object' && !Array.isArray(meta) ? meta.user_id : null;
+    if (typeof userId !== 'string' || Buffer.byteLength(userId) > METADATA_USER_ID_MAX_BYTES) return null;
+    const parsed = JSON.parse(userId);
+    const sid = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.session_id : null;
+    return typeof sid === 'string' && SESSION_ID_SHAPE.test(sid) ? sid : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Build the core proxy request listener — buffer the body, then forward with
  * account selection + retry (forwardRequest). Shared by the base HTTP server and
@@ -1247,8 +1283,14 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // no `messages`, so the walk could only ever come back empty-handed — after
       // reading as far into a multi-megabyte body as its bound allows.
       const provider = providerForPath(req.url);
-      const conversation = sessionId && provider === DEFAULT_PROVIDER ? conversationDigest(body) : null;
-      const pinKey = pinKeyFor(sessionId, conversation);
+      // The fork's fallback (U13/KTD3): with affinity on, a request with no
+      // session header takes its session id from `metadata.user_id`. With
+      // neither there is no key: the request is served, pins nothing, and its
+      // record carries a null key. Affinity off, this is upstream's derivation.
+      const keySessionId = sessionId
+        ?? (provider === DEFAULT_PROVIDER && resolveAffinityEnabled(config) ? metadataSessionId(body) : null);
+      const conversation = keySessionId && provider === DEFAULT_PROVIDER ? conversationDigest(body) : null;
+      const pinKey = pinKeyFor(keySessionId, conversation);
       if (record) {
         record.model = model;
         record.conversationKeyHash = hashConversationKey(pinKey);
@@ -1305,7 +1347,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         // The key is the conversation; these name it for the readout, which
         // groups by the session an operator recognises and needs the
         // conversation to tell one of its agents from another.
-        sessionId,
+        sessionId: keySessionId,
         conversation,
         dimensions: Object.fromEntries(usageDimensions.map(d => [d.name, d.key])),
       });
