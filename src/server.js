@@ -327,6 +327,9 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
   const boundHost = () => bindHost || config.proxy?.host;
   const upstream = config.upstream || 'https://api.anthropic.com';
   const holdMs = (config.holdSeconds || 0) * 1000;
+  // Fork KTD4: the manager's selector keeps its own copy of affinity.enabled;
+  // this server's config is the one source, so the two cannot disagree.
+  if (accountManager && 'affinityEnabled' in accountManager) accountManager.affinityEnabled = resolveAffinityEnabled(config);
 
   // The log directory is made up front and synchronously, so a path that
   // cannot be a directory (a file sitting there, no permission) is reported

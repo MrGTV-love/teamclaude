@@ -24,7 +24,7 @@ function accounts(n) {
   return Array.from({ length: n }, (_, i) => ({ name: `a${i}`, type: 'apikey', apiKey: `k${i}` }));
 }
 
-async function withProxy(count, opts, fn) {
+async function withProxy(count, opts, fn, config = {}) {
   const served = [];
   const upstream = http.createServer((req, res) => {
     served.push(req.headers['x-api-key'] || req.headers.authorization || null);
@@ -32,8 +32,8 @@ async function withProxy(count, opts, fn) {
     res.end('{}');
   });
   const upstreamPort = await listen(upstream);
-  const am = new AccountManager(accounts(count), 0.98, opts);
-  const proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upstreamPort}` });
+  const am = new AccountManager(opts.accounts || accounts(count), 0.98, opts);
+  const proxy = createProxyServer(am, { proxy: { apiKey: 'k' }, upstream: `http://127.0.0.1:${upstreamPort}`, ...config });
   const port = await listen(proxy);
   try {
     await fn({ port, served, am });
@@ -155,4 +155,76 @@ test('a request that names no conversation still pins by session', async () => {
     assert.equal(items.length, 1);
     assert.equal(items[0].id, SESSION);
   });
+});
+
+// Fork U6 (KTD2, KTD3, KTD7): the same server-level behaviour with
+// `affinity.enabled` on. The manager and the server read the one `affinity`
+// object, as index.js hands it to both.
+const AFFINITY = { enabled: true, requestLog: false };
+const affinityOn = { distributeSessions: true, affinity: AFFINITY };
+
+test('affinity on: two new conversations on two idle accounts start on different accounts (AE1)', async () => {
+  await withProxy(2, affinityOn, async ({ port, served }) => {
+    assert.equal(await post(port, { first: 'conversation one' }), 200);
+    assert.equal(await post(port, { first: 'conversation two' }), 200);
+    assert.equal(new Set(served).size, 2, `two conversations shared one account: ${JSON.stringify(served)}`);
+  }, { affinity: AFFINITY });
+});
+
+test('affinity on: a fork with the parent\'s session id and first message goes to the parent\'s account (AE3)', async () => {
+  await withProxy(3, affinityOn, async ({ port, served }) => {
+    const first = 'the parent conversation';
+    assert.equal(await post(port, { first }), 200);
+    // A forked subagent carries the parent's transcript, so its opening is the
+    // parent's; its later messages are its own.
+    for (const task of ['fork task one', 'fork task two']) {
+      assert.equal(await post(port, { first, rest: [{ role: 'assistant', content: 'ok' }, { role: 'user', content: task }] }), 200);
+    }
+    assert.equal(new Set(served).size, 1, `a fork left its parent's account: ${JSON.stringify(served)}`);
+  }, { affinity: AFFINITY });
+});
+
+test('affinity on: the same session id with a different first message is a new conversation', async () => {
+  await withProxy(3, affinityOn, async ({ port, served, am }) => {
+    assert.equal(await post(port, { first: 'the parent conversation' }), 200);
+    assert.equal(await post(port, { first: 'a different opening' }), 200);
+    assert.notEqual(served[0], served[1], 'a new conversation was stacked on the parent\'s account');
+    assert.equal(am.getStatus({ sessionDetail: true }).sessions.items.length, 2);
+  }, { affinity: AFFINITY });
+});
+
+test('affinity on: a conversation stays put when a higher-priority account comes back (AE2, KTD7)', async () => {
+  const fleet = [
+    { name: 'a0', type: 'apikey', apiKey: 'k0', priority: 0 },
+    { name: 'a1', type: 'apikey', apiKey: 'k1', priority: 1 },
+  ];
+  await withProxy(2, { ...affinityOn, accounts: fleet }, async ({ port, served, am }) => {
+    am.accounts[0].disabled = true;
+    const rest = [];
+    assert.equal(await post(port, { first: 'the one conversation' }), 200);
+    am.accounts[0].disabled = false;
+    for (let turn = 0; turn < 3; turn++) {
+      rest.push({ role: 'assistant', content: `turn ${turn}` }, { role: 'user', content: 'go on' });
+      assert.equal(await post(port, { first: 'the one conversation', rest: [...rest] }), 200);
+    }
+    assert.deepEqual(served, ['k1', 'k1', 'k1', 'k1'], 'priority preempted a healthy pin');
+    // A new conversation still honours priority first (KTD2).
+    assert.equal(await post(port, { first: 'a new conversation' }), 200);
+    assert.equal(served[4], 'k0');
+  }, { affinity: AFFINITY });
+});
+
+test('affinity on: a request with no conversation key goes least-loaded and pins nothing (KTD3)', async () => {
+  await withProxy(3, affinityOn, async ({ port, served, am }) => {
+    assert.equal(await post(port, { first: 'conversation one' }), 200);
+    assert.equal(await post(port, { first: 'conversation two' }), 200);
+    const busy = new Set(served);
+    for (let i = 0; i < 3; i++) {
+      assert.equal(await post(port, { session: null, first: `keyless ${i}` }), 200);
+    }
+    const keyless = served.slice(2);
+    assert.equal(new Set(keyless).size, 1, `keyless requests were rotated: ${JSON.stringify(keyless)}`);
+    assert.ok(!busy.has(keyless[0]), 'a keyless request went to a loaded account');
+    assert.equal(am.getStatus({ sessionDetail: true }).sessions.items.length, 2, 'a keyless request wrote a pin');
+  }, { affinity: AFFINITY });
 });

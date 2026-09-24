@@ -446,8 +446,9 @@ async function serverCommand() {
     config.sessionTitles = diskConfig.sessionTitles;
     sessionTitles.configure(config.sessionTitles);
     // Fork: the `affinity` object hot-applies like the knobs above. Server code
-    // reads it per request off this object; the weekly exemption is the one
-    // copy the manager holds. The request log's settings apply at restart.
+    // reads it per request off this object; the manager holds two copies (the
+    // weekly exemption and affinity.enabled for its selector), refreshed here.
+    // The request log's settings apply at restart.
     config.affinity = diskConfig.affinity;
     accountManager.setWeeklyAllowedExemption(config.affinity);
     // Both are read per request off this object (server.js) and the TUI already

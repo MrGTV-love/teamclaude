@@ -83,6 +83,27 @@ test('distribution on: priority still wins over session load-balancing', () => {
   }
 });
 
+// Fork KTD7 inverts the pinned half of the case above: with `affinity.enabled`
+// on, priority still orders a NEW placement (KTD2), but no longer moves a
+// conversation that is already healthy on a lower-priority account. The
+// affinity-off original is the test above plus this one's upstream arm.
+test('KTD7: with affinity on, a healthy pin beats priority; with it off, priority still wins', () => {
+  for (const affinity of [{ enabled: true }, undefined]) {
+    const am = new AccountManager([
+      oauth('a', { priority: 0 }),
+      oauth('b', { priority: 1 }),
+    ], 0.98, { distributeSessions: true, affinity });
+    for (const sid of ['s1', 's2']) {
+      const acc = am.getActiveAccount(null, null, null, sid);
+      am.recordSession(sid, acc.index);
+      assert.equal(acc.name, 'a', 'priority orders a new placement in both modes');
+    }
+    am.recordSession('pinned-on-b', 1);
+    const again = am.getActiveAccount(null, null, null, 'pinned-on-b');
+    assert.equal(again.name, affinity ? 'b' : 'a');
+  }
+});
+
 test('distribution on: a pinned session whose account is exhausted re-routes', () => {
   const am = mgr(['a', 'b'], { distributeSessions: true });
   am.recordSession('sess-1', 0);

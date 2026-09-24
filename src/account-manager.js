@@ -470,6 +470,10 @@ export class AccountManager {
     // Fork KTD10: don't bench on the shared weekly bucket while upstream still
     // serves the account (see _weeklyAllowedExempt). Default on.
     this.weeklyAllowedExemption = resolveWeeklyAllowedExemption({ affinity });
+    // Fork U6 (KTD2, KTD7): the affinity routing rules — a healthy pin beats
+    // priority and rollover preemption, and placement ranks by headroom. The
+    // same test as the server's resolveAffinityEnabled; off is upstream.
+    this.affinityEnabled = affinity?.enabled === true;
     // Fork U5 (R5, KTD5): one stream gate per account, made on first use by a
     // request with affinity on. Keyed by the account object, which survives a
     // removeAccount re-index; nothing here exists with affinity off.
@@ -541,10 +545,13 @@ export class AccountManager {
     return best;
   }
 
-  /** Hot-apply the weekly exemption from a reloaded `affinity` config object.
-   * @param {{weeklyAllowedExemption?: unknown}|null|undefined} affinity */
+  /** Hot-apply the weekly exemption, and (fork U6) `affinity.enabled`'s
+   * routing rules, from a reloaded `affinity` config object — the whole object
+   * the reload hands over, so both copies the manager holds follow it.
+   * @param {{weeklyAllowedExemption?: unknown, enabled?: unknown}|null|undefined} affinity */
   setWeeklyAllowedExemption(affinity) {
     this.weeklyAllowedExemption = resolveWeeklyAllowedExemption({ affinity });
+    this.affinityEnabled = affinity?.enabled === true;
   }
 
   /**
@@ -1057,7 +1064,12 @@ export class AccountManager {
     // An untagged request has no session to pin, so the walk below rests every
     // one of them on the current account. Spread them too, on their own cursor.
     if (!sessionId && this.distributeSessions && !this._pinnedAccountForModel(model, advisorModel)) {
-      const acc = this._selectUntagged(exclude, model, advisorModel);
+      // Fork (KTD3, U6): with affinity on, a request with no conversation key
+      // is placed as a new conversation would be — least-loaded by the KTD2
+      // order — and pins nothing (there is no key to pin).
+      const acc = this.affinityEnabled
+        ? this._pickLeastLoaded(exclude, model, advisorModel)
+        : this._selectUntagged(exclude, model, advisorModel);
       if (acc) return acc;
     }
     if (advisorModel) {
@@ -1219,6 +1231,15 @@ export class AccountManager {
       // while this account was out of reach is still there to be found when
       // traffic returns to it.
       if (!this._isAvailable(pinned, model, advisorModel) || exclude?.has(idx)) continue;
+      // Fork KTD7: with affinity on, a healthy pin beats both preemptions
+      // below. Each of them moves a conversation that is being served fine,
+      // and the cache rebuild that costs is what affinity exists to avoid; a
+      // pin moves only when its account cannot take the request (above) or on
+      // an R8 move signal.
+      if (this.affinityEnabled) {
+        this._reportServed(pinIdx, idx, exclude);
+        return pinned;
+      }
       // Rollover preemption (expiry routing): this candidate rolled over its
       // governing window, so staying would burn the week it just gained while
       // sooner-expiring quota goes unspent — the only pressure-driven force on a
@@ -1450,10 +1471,16 @@ export class AccountManager {
    * spread across equal-priority accounts instead of funnelling onto one. Order:
    * priority → [top pressure band, when expiry routing is on] → fewest active
    * sessions → fewest in-flight → highest expiry pressure (inert when expiry
-   * routing is off) → soonest weekly reset (the existing tiebreak). */
+   * routing is off) → soonest weekly reset (the existing tiebreak).
+   *
+   * Fork KTD2, with affinity on: the in-flight term is replaced by the U5
+   * stream count, and the most quota headroom (see _quotaHeadroom) ranks next,
+   * ahead of upstream's remaining tiebreaks. Headroom is compared negated so
+   * every term reads "lower wins". */
   _pickLeastLoadedEven(exclude = null, model = null, advisorModel = null) {
     const now = Date.now();
     const candidates = this._bandedCandidates(exclude, model, advisorModel);
+    const affinity = this.affinityEnabled;
     // One clock for every candidate: pressure rises continuously as a window
     // nears its reset, so scoring two accounts at different instants decides an
     // exact tie on the microseconds between two Date.now() reads.
@@ -1466,33 +1493,72 @@ export class AccountManager {
     let bestSpent = Infinity;
     let bestSessions = Infinity;
     let bestInFlight = Infinity;
+    let bestShortfall = Infinity;
     let bestPressure = Infinity;
     let bestReset = Infinity;
     candidates.forEach((account, i) => {
       const priority = account.priority || 0;
       const heldOff = spent[i];
       const sessions = this.sessionTracker.activeCountFor(account.index, now);
-      const inFlight = account.inFlight || 0;
+      const inFlight = affinity ? this._streamCount(account) : (account.inFlight || 0);
+      // Inert (0 for every candidate) with affinity off, so upstream's order
+      // is untouched there.
+      const shortfall = affinity ? -this._quotaHeadroom(account, model) : 0;
       const pressure = pressures[i];
       const reset = this._rankedReset(account, model);
       const samePriority = priority === bestPriority;
       const sameSpend = samePriority && heldOff === bestSpent;
+      const sameLoad = sameSpend && sessions === bestSessions && inFlight === bestInFlight;
+      const sameRoom = sameLoad && shortfall === bestShortfall;
       if (priority < bestPriority
         || (samePriority && heldOff < bestSpent)
         || (sameSpend && sessions < bestSessions)
         || (sameSpend && sessions === bestSessions && inFlight < bestInFlight)
-        || (sameSpend && sessions === bestSessions && inFlight === bestInFlight && pressure < bestPressure)
-        || (sameSpend && sessions === bestSessions && inFlight === bestInFlight && pressure === bestPressure && reset < bestReset)) {
+        || (sameLoad && shortfall < bestShortfall)
+        || (sameRoom && pressure < bestPressure)
+        || (sameRoom && pressure === bestPressure && reset < bestReset)) {
         best = account;
         bestPriority = priority;
         bestSpent = heldOff;
         bestSessions = sessions;
         bestInFlight = inFlight;
+        bestShortfall = shortfall;
         bestPressure = pressure;
         bestReset = reset;
       }
     });
     return best;
+  }
+
+  /** The account's stream count for placement (fork U6, KTD2): streams
+   * running plus those queued for a slot on its U5 gate — both are work
+   * committed to this account. 0 before any affinity request has used it.
+   * @param {any} account */
+  _streamCount(account) {
+    const s = this._streamGates.get(account)?.status();
+    return s ? s.active + s.queued : 0;
+  }
+
+  /** Quota headroom for placement (fork U6, KTD2): the distance to the
+   * switch threshold in the tighter of the two windows that can take the
+   * account out of rotation for this request — the shared 5-hour one and the
+   * weekly value that GATES the model (_isNearQuota: _governingWeekly, or the
+   * family's own bucket while the KTD10 exemption holds, so an account the
+   * exemption keeps in rotation is not ranked as full). An unread window
+   * counts as unused, as adaptive scoring reads it.
+   * @param {any} account @param {string|null} model */
+  _quotaHeadroom(account, model) {
+    const weekly = this._weeklyAllowedExempt(account)
+      ? this._familyOwnWeekly(account, model)
+      : this._governingWeekly(account, model);
+    const weeklyUsed = Number.isFinite(weekly) ? weekly : 0;
+    // The requested bucket's threshold, as the readout applies it: the window
+    // named may be a scoped one, which carries no threshold of its own.
+    const weeklyRoom = this.thresholdFor(this._weeklyBucketFor(model), account) - weeklyUsed;
+    const fiveHour = account.quota?.unified5h;
+    const fiveHourUsed = Number.isFinite(fiveHour) ? fiveHour : 0;
+    const fiveHourRoom = this.thresholdFor('unified5h', account) - fiveHourUsed;
+    return Math.max(0, Math.min(weeklyRoom, fiveHourRoom));
   }
 
   /** Record that a session's request was served by an account (always on, even
