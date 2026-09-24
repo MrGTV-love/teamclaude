@@ -30,6 +30,10 @@ import { responsesEventUsage, isResponsesBody, normalizeResponsesUsage } from '.
 import { classificationPath } from './classification-path.js';
 import { serveManagementMcp } from './mcp-tools.js';
 import { codexSpentWindows, isAccountWideCodexWindow } from './codex-quota.js';
+import {
+  BackoffLadder, DEFAULT_REQUEST_BUDGET_MS, LADDER_STEPS_MS, THROTTLE_PAUSE_MAX_SECONDS,
+  classify429, decideThrottle, parseRetryAfterSeconds, throttlePauseMs, throttleWaitMs,
+} from './rate-limit-policy.js';
 /** @typedef {import('./types.js').CodedError} CodedError */
 
 
@@ -1289,6 +1293,9 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       const stripHeaders = usageDimensionHeaderNames(config.proxy);
 
       const ctx = { account: null, status: null, tried: new Set(), reauthed: new Set(), model, advisorModel, pinnedIndex, provider, holdBudgetMs: holdMs, pinKey, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), record };
+      // The fork's per-request state (U4): the KTD8 deadline and the ladder.
+      // Nothing is added with affinity off.
+      Object.assign(ctx, affinityRequestState(accountManager, config));
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -1914,6 +1921,62 @@ export function resolveAffinityEnabled(config) {
   return config?.affinity?.enabled === true;
 }
 
+// One deadline per client request (KTD8), shared by every wait the request
+// makes: the throttle ladder here, and later the stream-cap queue wait and the
+// all-blocked hold. Read like resolveLogMaxBodyBytes: a quoted number counts,
+// and anything that is not a positive number is the default.
+export function resolveRequestBudgetMs(config) {
+  const raw = config?.affinity?.requestBudgetMs;
+  const ms = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw;
+  return Number.isFinite(ms) && ms > 0 ? ms : DEFAULT_REQUEST_BUDGET_MS;
+}
+
+// Test-only: multiplies the ladder steps and retry-after waits so a server test
+// can walk the ladder in milliseconds. Not documented for operators; the
+// shipped ladder is KTD11's, at scale 1.
+export function resolveBackoffTimeScale(config) {
+  const raw = config?.affinity?.backoffTimeScale;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 1;
+}
+
+// The ladder is per account and shared by every listener serving the same
+// AccountManager (the base server and the MITM terminator), so it hangs off the
+// manager rather than off one listener.
+/** @type {WeakMap<object, BackoffLadder>} */
+const laddersByManager = new WeakMap();
+/**
+ * @param {object} accountManager
+ * @param {number} timeScale
+ * @returns {BackoffLadder}
+ */
+function ladderFor(accountManager, timeScale) {
+  let ladder = laddersByManager.get(accountManager);
+  if (!ladder) {
+    ladder = new BackoffLadder(LADDER_STEPS_MS.map(ms => ms * timeScale));
+    laddersByManager.set(accountManager, ladder);
+  }
+  return ladder;
+}
+
+/**
+ * The fork's per-request routing state, spread onto a request's ctx. Empty with
+ * `affinity.enabled` off, so the ctx upstream builds is unchanged (KTD4).
+ * `deadlineAt` is the request's one KTD8 deadline; later waits (U5's queue and
+ * the all-blocked hold) draw on the same field.
+ * @param {object} accountManager
+ * @param {any} config
+ * @param {number} [now]
+ * @returns {{deadlineAt?: number, affinity?: {ladder: BackoffLadder, timeScale: number}}}
+ */
+export function affinityRequestState(accountManager, config, now = Date.now()) {
+  if (!resolveAffinityEnabled(config)) return {};
+  const timeScale = resolveBackoffTimeScale(config);
+  return {
+    deadlineAt: now + resolveRequestBudgetMs(config),
+    affinity: { ladder: ladderFor(accountManager, timeScale), timeScale },
+  };
+}
+
 // The per-request JSONL log (KTD13). On by default and independent of
 // `affinity.enabled`, because the baseline it is measured against is the fork
 // with this log on and the new routing off (KTD12). `affinity.requestLog: false`
@@ -2393,6 +2456,160 @@ export function exhaustedMessage(candidates, model, retryAfter) {
   return `No account can serve this request${scope}: ${relogin}; ${rest}.${when}${aside}`;
 }
 
+/**
+ * The fork's answer to a 429 that the quota switch did not take (U4; R7, R9,
+ * KTD6, KTD8, KTD11). Called from forwardRequest with affinity on; every path
+ * returns the request's outcome, so upstream's hop and inline wait never run.
+ *
+ *  - Header-bearing throttle: the account's ladder names a step, and the
+ *    account is paused for the longer of that step and the retry-after. The
+ *    pause is the only backoff (KTD8): a same-account retry simply waits on it
+ *    in admit(), like every other request for that account. When the wait does
+ *    not fit the request's budget (or passes upstream's absorb cap) and another
+ *    account has headroom, the request detours there instead; with nowhere to
+ *    go it holds to its deadline and the 429 goes back.
+ *  - Headerless (request_scoped): no pause; the request hops to an account it
+ *    has not tried, at most once per account, then the 429 goes back.
+ *  - A quota 429 that could not rotate (the request's retries were spent, e.g.
+ *    by a 401 re-auth) goes back. A spent shared bucket still holds the account
+ *    until its reset, as the quota switch above does, and the client is told
+ *    that hold. (One that can rotate never reaches here: the switch above
+ *    holds the account and moves the request.)
+ *
+ * Every other 429 given back carries upstream's retry-after clamped to [1, 300]
+ * as upstream's own relay does, less the time already held; none when upstream
+ * sent none (KTD8: nothing invented).
+ *
+ * A detour or hop is per-request (KTD6): it moves via ctx.hopTo and writes no
+ * pin beyond what upstream's selection already does.
+ *
+ * @param {any} a
+ * @returns {Promise<void>}
+ */
+async function affinityRateLimit429(a) {
+  const { req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route,
+    account, maxRetries, admittedLoad, inflightAtPause, sentAt, requestScoped, refusal, retryAfterHeader, quotaUnrotated,
+    quotaHoldSeconds } = a;
+  const retryAfterSeconds = parseRetryAfterSeconds(retryAfterHeader);
+  const arrivedAt = Date.now();
+  // What the client is told: upstream's own number (none when it sent none —
+  // KTD8, nothing invented), clamped to [1, 300] as upstream's own relay does
+  // and as the account pause is, less the time this request was already held.
+  const clientRetryAfter = () => (retryAfterSeconds == null ? null : Math.max(1,
+    Math.min(retryAfterSeconds, THROTTLE_PAUSE_MAX_SECONDS) - Math.floor((Date.now() - arrivedAt) / 1000)));
+  const retry = (/** @type {number} */ nextRetryCount) => {
+    if (clientGone(res)) { ctx.abandoned = true; return undefined; }
+    return forwardRequest(req, res, body, accountManager, upstream, nextRetryCount, hooks, reqId, ctx, logDir, sx, route);
+  };
+  const giveBack = (/** @type {string} */ message) => {
+    ctx.status = 429;
+    if (res.headersSent || clientGone(res)) return;
+    /** @type {Record<string, string>} */
+    const headers = { 'Content-Type': 'application/json' };
+    const secs = clientRetryAfter();
+    if (secs != null) headers['retry-after'] = String(secs);
+    res.writeHead(429, headers);
+    res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message } }));
+  };
+  // An account this request may still move to: not tried, not one a rollover
+  // moved it off, not inside its own 429 pause. pickAlternate, so the detour
+  // leaves the fleet cursor where it is (#286).
+  // A pinned request (/tc-acct or TC_ACCT) never rotates or fails over, so it
+  // has no alternate: it waits on its own account or holds, then fails.
+  const alternate = () => {
+    if (ctx.pinnedIndex != null) return null;
+    if (retryCount >= maxRetries) return null;
+    const alt = accountManager.pickAlternate(
+      new Set([...ctx.tried, ...(ctx.rolledOff || []), account.index]),
+      ctx.model, ctx.advisorModel, ctx.provider,
+    );
+    return alt && !accountManager.isPaused(alt.index) ? alt : null;
+  };
+
+  if (quotaUnrotated) {
+    console.log(`[TeamClaude] Quota 429 on "${account.name}" with no account left to rotate to; returning it to the client`);
+    if (quotaHoldSeconds != null) {
+      // The decision table's quota row: hold the account until its reset, so the
+      // next request does not pay another refusal, and tell the client that
+      // real hold (as the all-blocked answer after a rotating switch does).
+      accountManager.markRateLimited(account.index, quotaHoldSeconds);
+      ctx.status = 429;
+      if (res.headersSent || clientGone(res)) return;
+      res.writeHead(429, { 'Content-Type': 'application/json', 'retry-after': String(quotaHoldSeconds) });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Rate limited: account quota spent.' } }));
+      return;
+    }
+    giveBack('Rate limited: account quota spent.');
+    return;
+  }
+
+  if (requestScoped) {
+    const alt = alternate();
+    if (alt) {
+      ctx.hopTo = alt.index;
+      ctx.tried.add(account.index);
+      console.log(`[TeamClaude] 429 with no rate-limit headers on "${account.name}" — hopping this request to "${alt.name}"`
+        + (refusal ? ` (${safeLine(refusal)})` : ''));
+      return retry(retryCount + 1);
+    }
+    console.log(`[TeamClaude] 429 with no rate-limit headers on "${account.name}" — every account tried once; returning it to the client`
+      + (refusal ? ` (${safeLine(refusal)})` : ''));
+    giveBack(refusal || 'Upstream refused this request (429) without rate-limit headers.');
+    return;
+  }
+
+  const { ladder, timeScale } = ctx.affinity;
+  const { step, stepMs } = ladder.onThrottle(account, { advance: !inflightAtPause, sentAt });
+  // The highest step the request reached, across every account it tried.
+  if (ctx.record) ctx.record.backoffStep = Math.max(ctx.record.backoffStep ?? 0, step);
+  const waitMs = throttleWaitMs(retryAfterSeconds, stepMs, timeScale);
+  // The account pause is clamped the way upstream clamps its retry-after, so an
+  // hour-long retry-after cannot bench an account selection keeps choosing.
+  // Extends a pause already standing, never shortens it.
+  const pauseMs = throttlePauseMs(waitMs, timeScale);
+  accountManager.pauseAccount(account.index, pauseMs / 1000, admittedLoad);
+  sx?.noteRateLimited(Math.max(1, Math.ceil(pauseMs / 1000)));
+
+  const now = Date.now();
+  const pausedUntil = accountManager.accounts[account.index]?.pausedUntil ?? now;
+  const pauseLeftMs = Math.max(0, pausedUntil - now);
+  const remainingMs = (ctx.deadlineAt ?? now) - now;
+  const alt = alternate();
+  // The decision reads the unclamped wait: a retry-after past the pause clamp
+  // still does not fit, so the request detours or holds rather than retrying
+  // the account before upstream said it could.
+  const decisionWaitMs = Math.max(pauseLeftMs, waitMs);
+  const decision = decideThrottle({
+    waitMs: decisionWaitMs,
+    remainingMs,
+    absorbCapMs: RATE_LIMIT_ABSORB_MAX_SECONDS * 1000 * timeScale,
+    altAvailable: !!alt,
+  });
+
+  if (decision === 'retry_same') {
+    ctx.ladderRetries = (ctx.ladderRetries || 0) + 1;
+    console.log(`[TeamClaude] Rate-limit 429 on "${account.name}" — ladder step ${step}, pausing ${Math.ceil(pauseMs / 1000)}s and retrying the same account`);
+    // Pinned to this account for the one attempt; admit() holds it until the
+    // pause lifts. retryCount is left alone: ladder retries have their own
+    // counter (KTD8), and the budget is what bounds them.
+    ctx.hopTo = account.index;
+    return retry(retryCount);
+  }
+  if (decision === 'detour' && alt) {
+    ctx.hopTo = alt.index;
+    ctx.tried.add(account.index);
+    console.log(`[TeamClaude] Rate-limit 429 on "${account.name}" — a ${Math.ceil(decisionWaitMs / 1000)}s wait does not fit this request; detouring it to "${alt.name}"`);
+    return retry(retryCount + 1);
+  }
+  // Nowhere to go and no budget for the wait: hold to the deadline (R9), then
+  // the client gets the 429.
+  console.log(`[TeamClaude] Rate-limit 429 on "${account.name}" — no account free; holding ${Math.ceil(Math.max(0, remainingMs) / 1000)}s to the request deadline`);
+  if (remainingMs > 0) await waitForRetry(remainingMs, ctx.signal);
+  if (clientGone(res)) { ctx.abandoned = true; return; }
+  const secs = clientRetryAfter();
+  giveBack(secs != null ? `Rate limited; retry in ${secs}s.` : 'Rate limited.');
+}
+
 export async function forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, useSx) {
   const maxRetries = accountManager.accounts.length;
   // This function is exported, so a caller may hand us a ctx built elsewhere.
@@ -2577,7 +2794,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
 
   // Track which account handles this request
   ctx.account = account.name;
-  noteAttempt(ctx.record, account, retryCount);
+  // Ladder retries keep their own counter (KTD8) so they never spend upstream's
+  // account-count cap; the record's retry count is both together.
+  noteAttempt(ctx.record, account, retryCount + (ctx.ladderRetries || 0));
   // Pin this conversation to the serving account for the model's weekly bucket
   // (for affinity) and keep it "active" in the running-sessions readout. Passive
   // when distribution is off.
@@ -2759,6 +2978,8 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // this is what lets a revalidation probe (a throttled account selected by
     // _selectProbe) clear its own hold and return the fleet to service.
     if (upstreamRes.status !== 429) accountManager.clearRateLimited(account.index);
+    // The account served: its next throttle starts the ladder from the bottom.
+    if (ctx.affinity && upstreamRes.status < 400) ctx.affinity.ladder.reset(account);
 
     // Two kinds of 429 are handled differently below: a quota rejection rotates
     // to another account; a transient rate-limit throttle pauses + retries the
@@ -2782,7 +3003,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       const requestScoped = retryAfterHeader == null && Object.keys(rateLimitHeaders).length === 0;
       // Read before this 429's own pause or hold below: one already standing
       // now was begun by another request after this one was sent.
-      const inflightAtPause = !!ctx.record && inflightAtPauseFor(accountManager, account.index, sentAt);
+      // The ladder reads it too (U4): only a 429 on a request sent after the
+      // current pause began advances the account's ladder.
+      const inflightAtPause = (!!ctx.record || !!ctx.affinity) && inflightAtPauseFor(accountManager, account.index, sentAt);
       // The body is diagnostic for a request-scoped refusal (it names the
       // reason) and noise otherwise — except to the request record, which keeps
       // its type, code and request id (never the message) from every 429.
@@ -2823,13 +3046,26 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         || codexAccountSpent;
       const fableRejected = rl['anthropic-ratelimit-unified-7d_oi-status'] === 'rejected' && !generalRejected;
       const codexFamilyRejected = spentCodexWindows.length > 0 && !generalRejected;
+      // With affinity on, the U4 classifier reads the table (R12): it also
+      // takes a rejected unified status whose claim names a shared window
+      // (five_hour, seven_day) as that window's quota, which upstream's
+      // per-window statuses alone would read as a throttle and ladder on.
+      const policy = ctx.affinity
+        ? classify429(rl, { retryAfterPresent: retryAfterHeader != null, spentCodexWindows })
+        : null;
+      const claimRejected = policy?.kind === 'quota' && !generalRejected && !fableRejected && !codexFamilyRejected;
       // R12: which limit this was, in the plan's kinds, read from the same
-      // headers the branches below act on. U4 refines the policy, not this.
+      // headers the branches below act on.
       if (ctx.record) {
-        note429(ctx.record, classify429Kind(rl, { retryAfterPresent: retryAfterHeader != null, spentCodexWindows }),
-          { inflightAtPause });
+        note429(ctx.record, policy
+          ? policy.limitKind
+          : classify429Kind(rl, { retryAfterPresent: retryAfterHeader != null, spentCodexWindows }),
+        { inflightAtPause });
+        // A quota switch and a headerless hop take no ladder step (U4).
+        // Never lowers a step an earlier throttle on this request reached.
+        if (policy && policy.kind !== 'throttle') ctx.record.backoffStep ??= 0;
       }
-      if ((generalRejected || fableRejected || codexFamilyRejected) && retryCount < maxRetries) {
+      if ((generalRejected || claimRejected || fableRejected || codexFamilyRejected) && retryCount < maxRetries) {
         // A Fable-only rejection leaves the account fine for other models, so we
         // do NOT throttle it globally — the recorded Fable utilization makes
         // selection skip it for Fable requests only. A general rejection spends a
@@ -2856,6 +3092,21 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         ctx.tried.add(account.index);
         if (clientGone(res)) { ctx.abandoned = true; return; }
         return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      }
+
+      // The fork's 429 policy (U4; R7, R9, KTD8, KTD11). It replaces upstream's
+      // one-hop-then-inline-wait for everything below the quota switch, and
+      // every branch returns: nothing after this block runs with affinity on.
+      if (ctx.affinity) {
+        return affinityRateLimit429({
+          req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route,
+          account, maxRetries, admittedLoad, inflightAtPause, sentAt, requestScoped, refusal, retryAfterHeader,
+          quotaUnrotated: generalRejected || claimRejected || fableRejected || codexFamilyRejected,
+          // A spent shared bucket holds the whole account, as the rotate path
+          // above does (same upstream cap); a Fable- or Codex-family one does not.
+          quotaHoldSeconds: (generalRejected || claimRejected) && !fableRejected && !codexFamilyRejected
+            ? Math.min(Math.max(retryAfter, 1), 3600) : null,
+        });
       }
 
       retryAfter = Math.min(Math.max(retryAfter, 1), 300);
