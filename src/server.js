@@ -14,6 +14,7 @@ import { ensureCerts, createConnectHandler, mitmHosts } from './mitm.js';
 import { patchAccountUuid } from './account-uuid-rewrite.js';
 import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
+import { applyZeroContextSkills, resolveZeroContextSkillsOptions, ZERO_CTX_STRIP_HEADERS } from './zero-context-skills.js';
 import { parseRequestModel, parseAdvisorModel } from './account-manager.js';
 import { TopLevelFieldFinder, modelGlobMatches } from './model.js';
 import { conversationDigest, pinKeyFor } from './conversation.js';
@@ -466,7 +467,7 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         res.writeHead(200, { 'Content-Type': 'application/json' });
         // Counters only: how full the upstream admission gate is (see
         // upstream-fetch.js), never which origins or requests.
-        res.end(JSON.stringify({ ...extra, ...status, upstreamPool: upstreamPoolStatus() }, null, 2));
+        res.end(JSON.stringify({ ...extra, ...status, capabilities: { ...(extra.capabilities || {}), zeroContextSkills: true }, upstreamPool: upstreamPoolStatus() }, null, 2));
         return;
       }
 
@@ -1337,8 +1338,12 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // internal project and branch names to Anthropic for no benefit, so they
       // are dropped with the other proxy-control headers.
       const stripHeaders = usageDimensionHeaderNames(config.proxy);
+      for (const h of ZERO_CTX_STRIP_HEADERS) stripHeaders.add(h);
+      const zeroContextSkills = resolveZeroContextSkillsOptions(req.headers, {
+        loopback: loopbackExempt(req.headers, req.socket?.remoteAddress, config.proxy),
+      });
 
-      const ctx = { account: null, status: null, tried: new Set(), reauthed: new Set(), model, advisorModel, pinnedIndex, provider, holdBudgetMs: holdMs, pinKey, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), record };
+      const ctx = { account: null, status: null, tried: new Set(), reauthed: new Set(), model, advisorModel, pinnedIndex, provider, holdBudgetMs: holdMs, pinKey, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, zeroContextSkills, logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), record };
       // The fork's per-request state (U4): the KTD8 deadline and the ladder.
       // Nothing is added with affinity off.
       Object.assign(ctx, affinityRequestState(accountManager, config, Date.now(),
@@ -3122,8 +3127,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   }
 
   // Every rewrite below runs inside rewriteRequestBody (exported for tests);
-  // Content-Length is refreshed below because the body can shrink.
-  let sendBody = rewriteRequestBody(body, account, req.url, req.headers['content-type']);
+  // Content-Length is refreshed below because the body can shrink or grow.
+  let sendBody = rewriteRequestBody(body, account, req.url, req.headers['content-type'], {
+    zeroContextSkills: ctx.zeroContextSkills,
+  });
   // If the body changed length (sanitize, model rewrite, or field strip), update
   // Content-Length so the upstream doesn't receive a mismatched framing and
   // truncate or stall.
@@ -4241,13 +4248,18 @@ function extractUsageFromBody(buffer, accountIndex, accountManager, onUsage = nu
 // forwardRequest only threads the result into Content-Length and the log.
 // Each step is a no-op returning the same Buffer when it has nothing to do,
 // so untouched bodies keep their exact bytes.
-export function rewriteRequestBody(body, account, url, contentType) {
+export function rewriteRequestBody(body, account, url, contentType, opts = null) {
   let sendBody = body;
   // The rewrites below are Anthropic-shaped and must not touch another
   // provider's payload: a Responses API body has no metadata.user_id to patch
   // and no Anthropic tool-pairing rule to repair, so running them would at
   // best waste a pass and at worst corrupt a valid request.
   if (rewritesBody(account)) {
+    // Opt-in zero-context skill catalog stripping and direct per-turn skill
+    // injection for loopback Claude Code sessions.
+    if (opts?.zeroContextSkills?.enabled) {
+      sendBody = applyZeroContextSkills(sendBody, url, contentType, opts.zeroContextSkills);
+    }
     // Strip orphaned tool_use / tool_result blocks so a client that compacted or
     // interrupted a turn can't wedge the session with Anthropic's non-retryable
     // 400 ("tool_use ids were found without tool_result blocks").
