@@ -326,3 +326,22 @@ test('live proxy advertises capability, strips control headers, rewrites opted-i
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('/teamclaude/status advertises zeroContextSkills: false when trustLoopback is false', async () => {
+  const am = new AccountManager([{ name: 'test-acct', type: 'apikey', apiKey: 'sk-test-123' }], 0.98);
+  const proxy = createProxyServer(am, {
+    proxy: { port: 0, host: '127.0.0.1', apiKey: 'tc-key', trustLoopback: false },
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  const proxyPort = /** @type {import('node:net').AddressInfo} */ (proxy.address()).port;
+  try {
+    const statusRes = await fetch(`http://127.0.0.1:${proxyPort}/teamclaude/status`, {
+      headers: { 'x-api-key': 'tc-key' },
+    });
+    assert.equal(statusRes.status, 200);
+    const statusJson = await statusRes.json();
+    assert.equal(statusJson.capabilities?.zeroContextSkills, false);
+  } finally {
+    proxy.close();
+  }
+});
